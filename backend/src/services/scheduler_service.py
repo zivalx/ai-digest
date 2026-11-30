@@ -254,6 +254,31 @@ class SchedulerService:
                 await self.run_finance_cycle(config)
             except Exception as e:  # noqa: BLE001 - one source must not kill the tick
                 logger.error("Finance cycle failed for config %s: %s", config.name, e, exc_info=True)
+        await self.drain_backlog()
+
+    async def drain_backlog(self) -> Dict[str, int]:
+        """Push mentions and calls still waiting for trender, independent of any source.
+
+        A source's cycle pushes the backlog too, but with every source disabled (or all of them
+        failing before their push step) nothing else would ever retry it, and /health/deep would
+        stay degraded on ``push``. Same rules and window as the cycle's own push; after a
+        successful cycle this finds nothing and sends nothing. Never raises.
+        """
+        stats: Dict[str, int] = {}
+        try:
+            async with self.session_factory() as db:
+                await self._push(db, [], stats)
+                calls = await self.repush_unpushed_calls(db)
+                await db.commit()
+            if stats.get("pushed") or calls.sent:
+                logger.info(
+                    "Backlog drained: %d mention(s) sent, %d failed; %d call(s) sent, %d pushed, %d failed",
+                    stats.get("pushed", 0), stats.get("push_failed", 0),
+                    calls.sent, calls.pushed, calls.failed,
+                )
+        except Exception as e:  # noqa: BLE001 - the tick must survive a bad backlog push
+            logger.error("Backlog drain failed: %s", e, exc_info=True)
+        return stats
 
     async def run_finance_cycle(self, source_config: SourceConfig) -> Cycle:
         """
