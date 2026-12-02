@@ -12,6 +12,8 @@ import logging
 from typing import Dict, Any, List, Optional
 from datetime import datetime
 
+from ..config import secret_env
+
 from langchain_openai import ChatOpenAI
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
@@ -66,7 +68,7 @@ class SummaryService:
     def _create_llm(self):
         """Create LLM instance based on provider."""
         if self.llm_provider == "openai":
-            api_key = os.getenv("OPENAI_API_KEY")
+            api_key = secret_env("OPENAI_API_KEY")
             if not api_key:
                 raise ValueError("OPENAI_API_KEY environment variable not set")
 
@@ -80,7 +82,7 @@ class SummaryService:
         elif self.llm_provider == "anthropic":
             from langchain_anthropic import ChatAnthropic
 
-            api_key = os.getenv("ANTHROPIC_API_KEY")
+            api_key = secret_env("ANTHROPIC_API_KEY")
             if not api_key:
                 raise ValueError("ANTHROPIC_API_KEY environment variable not set")
 
@@ -93,7 +95,7 @@ class SummaryService:
 
         elif self.llm_provider == "xai":
             # xAI/Grok uses OpenAI-compatible API
-            api_key = os.getenv("XAI_API_KEY")
+            api_key = secret_env("XAI_API_KEY")
             if not api_key:
                 raise ValueError("XAI_API_KEY environment variable not set")
 

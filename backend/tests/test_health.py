@@ -68,7 +68,7 @@ async def test_shape_is_what_the_watchdog_reads(session_factory):
     await _cycle(session_factory, timedelta(hours=1))
     result = await _health(session_factory)
     assert result["status"] == "ok"
-    assert set(result["checks"]) == {"database", "feeder", "extraction", "push"}
+    assert set(result["checks"]) == {"database", "feeder", "extraction", "push", "standby"}
     for check in result["checks"].values():
         assert isinstance(check["ok"], bool) and isinstance(check["detail"], str)
     assert status_code_for(result) == 200
@@ -193,3 +193,40 @@ async def test_database_down_is_down_with_503():
     assert _failing(result) == ["database"]
     assert status_code_for(result) == 503
     assert "db gone" not in str(result)  # no error text leaks to the unauthenticated caller
+
+
+# --- standby (collector contract, Step 2): shown, never degrading -----------------------------
+
+def _standby_settings(**kw):
+    from dataclasses import replace
+    return replace(_settings(), track_record_standby_enabled=True, llm_daily_budget_usd=1.0, **kw)
+
+
+@pytest.mark.asyncio
+async def test_standby_is_reported_disabled_by_default(session_factory):
+    result = await _health(session_factory)
+    assert result["checks"]["standby"] == {"ok": True, "detail": "standby: disabled"}
+
+
+@pytest.mark.asyncio
+async def test_standby_state_idle_covering_and_budget_reached_never_degrade(session_factory, monkeypatch):
+    from src.models import LlmDailySpend
+    from src.services import standby_service
+
+    monkeypatch.setattr(standby_service, "_LAST_STATE", {"state": "idle", "channels": [], "at": None})
+    result = await _health(session_factory, settings=_standby_settings())
+    assert result["checks"]["standby"]["detail"].startswith("standby: idle")
+
+    monkeypatch.setattr(standby_service, "_LAST_STATE",
+                        {"state": "covering", "channels": ["telegram:NoamGil"], "at": NOW})
+    result = await _health(session_factory, settings=_standby_settings())
+    assert result["checks"]["standby"]["ok"] is True
+    assert result["checks"]["standby"]["detail"].startswith("standby: covering telegram:NoamGil")
+
+    async with session_factory() as db:  # today's spend reached the cap (e.g. after a restart)
+        db.add(LlmDailySpend(day=NOW.strftime("%Y-%m-%d"), usd=1.0, input_tokens=1, items=1))
+        await db.commit()
+    result = await _health(session_factory, settings=_standby_settings())
+    assert result["checks"]["standby"]["ok"] is True
+    assert result["checks"]["standby"]["detail"].startswith("standby: budget reached")
+    assert "$1.00 of $1.00" in result["checks"]["standby"]["detail"]

@@ -101,12 +101,19 @@ def test_env_template_lists_every_variable_the_code_reads():
     documented = set(re.findall(r"^#?\s*([A-Z][A-Z0-9_]+)=", template, re.M))
     read = set()
     for path in SRC.rglob("*.py"):
-        read |= set(re.findall(r'os\.getenv\(\s*"([A-Z][A-Z0-9_]+)"', path.read_text()))
+        text = path.read_text()
+        read |= set(re.findall(r'os\.getenv\(\s*"([A-Z][A-Z0-9_]+)"', text))
+        # settings read through config.py helpers (_positive / _non_negative)
+        read |= set(re.findall(r'_(?:positive|non_negative)\(\s*"([A-Z][A-Z0-9_]+)"', text))
     # Derived per source config (<credential_ref>_API_ID ...) and not settings:
     read -= {"DATABASE_URL", "TELEGRAM_SESSION_PATH", "UI_DIR"}  # set by compose / the Dockerfile
     assert read <= documented, sorted(read - documented)
     for needed in ("TRENDER_BASE_URL", "TRENDER_INGEST_TOKEN", "POSTGRES_PASSWORD",
-                   "FEEDER_ENABLED", "YOUTUBE_WHISPER_MODEL", "ANTHROPIC_API_KEY"):
+                   "FEEDER_ENABLED", "YOUTUBE_WHISPER_MODEL", "ANTHROPIC_API_KEY",
+                   # collector contract: Mac runner + server standby
+                   "TRENDER_INGEST_TOKEN_FILE", "DAILY_RUNNER_SOURCES",
+                   "TRACK_RECORD_STANDBY_ENABLED", "TRACK_RECORD_STANDBY_CHANNELS",
+                   "TRACK_RECORD_STANDBY_STALE_HOURS", "LLM_DAILY_BUDGET_USD", "LLM_USD_PER_MTOK"):
         assert needed in documented
 
 

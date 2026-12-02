@@ -13,6 +13,8 @@ from typing import List, Dict, Any
 from datetime import datetime
 import asyncio
 
+from ..config import secret_env
+
 logger = logging.getLogger(__name__)
 
 
@@ -153,7 +155,7 @@ class CollectionOrchestrator:
 
         # Build client config from environment variables
         client_id = os.getenv(f"{credential_ref}_CLIENT_ID")
-        client_secret = os.getenv(f"{credential_ref}_CLIENT_SECRET")
+        client_secret = secret_env(f"{credential_ref}_CLIENT_SECRET")
         user_agent = os.getenv(f"{credential_ref}_USER_AGENT", "Daigest/2.0")
 
         if not client_id or not client_secret:
@@ -282,7 +284,7 @@ class CollectionOrchestrator:
 
         # Build client config
         api_id = os.getenv(f"{credential_ref}_API_ID")
-        api_hash = os.getenv(f"{credential_ref}_API_HASH")
+        api_hash = secret_env(f"{credential_ref}_API_HASH")
         # Older .env files use *_PHONE_NUMBER; accept both spellings.
         phone = os.getenv(f"{credential_ref}_PHONE") or os.getenv(f"{credential_ref}_PHONE_NUMBER")
 
@@ -305,7 +307,7 @@ class CollectionOrchestrator:
             return input("Enter Telegram login code: ")
 
         async def get_password():
-            return os.getenv(f"{credential_ref}_PASSWORD", "")
+            return (secret_env(f"{credential_ref}_PASSWORD") or "")
 
         # The login session is a file. TELEGRAM_SESSION_PATH puts it on a persistent volume
         # (the library default is a file in the working directory, lost when the container
@@ -358,7 +360,7 @@ class CollectionOrchestrator:
         from connectors.twitter import TwitterCollector, TwitterClientConfig, TwitterCollectSpec
 
         # Build client config
-        bearer_token = os.getenv(f"{credential_ref}_BEARER_TOKEN")
+        bearer_token = secret_env(f"{credential_ref}_BEARER_TOKEN")
 
         if not bearer_token:
             raise CollectionError(f"Missing Twitter credentials for {credential_ref}")
@@ -392,7 +394,7 @@ class CollectionOrchestrator:
         from connectors.gnews import GNewsCollector, GNewsClientConfig, GNewsCollectSpec
 
         # Build client config
-        api_key = os.getenv(f"{credential_ref}_API_KEY")
+        api_key = secret_env(f"{credential_ref}_API_KEY")
 
         if not api_key:
             raise CollectionError(f"Missing GNews credentials for {credential_ref}")

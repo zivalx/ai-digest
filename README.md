@@ -327,7 +327,8 @@ backups and the watchdog belong to the `zivalx-ops` repo (`runbooks/first-deploy
   `/health/deep`. The build needs the collectors library checked out at `/opt/collectors`
   (it copies the source into `backend/collectors_src` and removes it afterwards).
 - `GET /health/deep`: `{"status": "ok|degraded|down", "checks": {...}}` for the watchdog. It
-  checks the database and the age of the last finished feeder cycle (limit 2 x interval + 30 min).
+  checks the database and the age of the last finished feeder cycle (limit 2 x interval + 30 min),
+  and shows the track-record standby state (informational, never degraded).
 - The container runs `alembic upgrade head` on every start, then uvicorn with one worker (the
   feeder lives in that process).
 
@@ -360,6 +361,75 @@ is done and nothing is pushed twice. The YouTube collector takes the newest N vi
 and does not itself stop at a date, so the real reach is N videos per channel (default 40), then
 filtered to the window. LLM calls cost money: dry-run first. See the docstring in
 `backend/src/backfill.py`.
+
+### Track record: daily Mac runner and server standby
+
+Shared contract with trender (`/api/track-record`: `POST /collector-runs`,
+`POST /collector-items/lookup`, `GET /freshness`). Every collection reports a *collector run*
+with the ids of the items it processed, so trender knows per channel when it was last collected
+and which items any collector already did.
+
+**Mac runner (primary).** The owner's Mac collects and extracts once a day with the signed-in
+Claude Code account (`LLM_PROVIDERS=claude_code`) and pushes to trender:
+
+```
+cd backend
+python -m src.daily_runner --dry-run                  # each channel's window, nothing collected
+python -m src.daily_runner                            # sources from DAILY_RUNNER_SOURCES
+python -m src.daily_runner --source "Finance TG"      # one source config
+```
+
+- Opt-in per source config: `DAILY_RUNNER_SOURCES` (names, comma-separated, or `*` for every
+  enabled finance source with the track record on) or `--source`.
+- Window per channel: `max(start of this Mac's last ok run of it - 48 h, now - 7 d)` from the
+  local database (no history: 7 days). A partial run does not move it, so failed items are
+  retried. The runner does not call `GET /freshness` (behind the edge's basic auth); it only
+  uses the two token-protected POSTs.
+- Items in the local ledger, or that trender reports as known, are not extracted again
+  (Telegram ids go to trender as `<channel lower-case>:<message id>`, so the Mac and the
+  server agree however each spells the channel). Then
+  calls and mentions are pushed and one run per channel is posted: `ok`, `partial` (some items
+  failed) or `failed` (collection failed, still posted).
+- Never prompts (stdin is detached): an expired Telegram session fails that channel instead of
+  hanging. Logs go to `LOG_DIR` like every other run. Exit code 0 ok, 1 failed / not posted,
+  2 nothing opted in, 3 partial.
+- YouTube: the run is posted under the channel name the videos carry. When trender cannot map a
+  handle you configured (no run yet), add `"channel_names": {"@handle": "Display Name"}` to the
+  source's `collect_spec`.
+
+Schedule it with launchd (nothing is installed until you run this; `--print` shows the plist):
+
+```
+backend/scripts/mac/install.sh --print \
+  --python ~/repos_/ai-digest/.venv/bin/python \
+  --collectors-src ~/repos_/collectors/collectors/src \
+  --database-url postgresql+asyncpg://USER@localhost:5432/ai_digest_tr \
+  --trender-base-url https://TRENDER_HOST \
+  --token-file ~/path/to/trender-ingest-token \
+  --telegram-session ~/path/to/telegram \
+  --hour 6 --minute 0
+backend/scripts/mac/install.sh ...same flags without --print...   # writes and loads the agent
+launchctl kickstart gui/$(id -u)/com.zivalx.ai-digest.daily-runner  # one run now
+backend/scripts/mac/uninstall.sh
+```
+
+The plist passes the environment explicitly (`PYTHONPATH`, `DATABASE_URL`, `TRENDER_BASE_URL`,
+`TRENDER_INGEST_TOKEN_FILE`, `TELEGRAM_SESSION_PATH`, `LLM_PROVIDERS=claude_code`, `LOG_DIR`,
+`DAILY_RUNNER_SOURCES`). The token itself is never written into it: the runner reads the first
+line of the token file (keep it `chmod 600`).
+
+**Server standby.** With `TRACK_RECORD_STANDBY_ENABLED=true` (and `FEEDER_ENABLED=true`), every
+feeder tick reads `GET /freshness` over the internal network; each channel listed in
+`TRACK_RECORD_STANDBY_CHANNELS` (`source:channel`, `*` = all; compared case-insensitively) with
+no ok run for `TRACK_RECORD_STANDBY_STALE_HOURS` (default 36) is collected on the server as
+collector `server` with the API key, skipping items any collector already processed. Extraction
+stops when today's (UTC) estimated LLM spend would pass `LLM_DAILY_BUDGET_USD` (default 1.00;
+input tokens = characters / 4 at `LLM_USD_PER_MTOK`); that run is posted `partial` with error
+`budget reached`. The spend is kept in the `llm_daily_spend` table, so restarts do not reset it.
+When the Mac posts again the channel is fresh and the standby is idle. The channel must be in a
+finance, track-record source config's `channels` (its `enabled` flag is not needed).
+`/health/deep` shows `standby: disabled | idle | covering <channels> | budget reached` and never
+degrades because of it (stale channels page from trender).
 
 ### Run logs and the calls report
 

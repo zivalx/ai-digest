@@ -5,16 +5,25 @@ POSTs batches to ``{TRENDER_BASE_URL}/api/discovery/mentions`` and
 ``{TRENDER_BASE_URL}/api/track-record/calls``. Sends a bearer
 token when ``TRENDER_INGEST_TOKEN`` is set (Hetzner); open locally. Retries a
 couple of times on network failure or HTTP 5xx with exponential backoff.
+
+Collector-run contract (shared with trender, ``/api/track-record``):
+``GET /freshness`` (per-channel last successful collection), ``POST
+/collector-items/lookup`` (item ids any collector already processed) and ``POST
+/collector-runs`` (one collection run with the ids it processed).
 """
 import asyncio
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 import httpx
 
 from ..config import get_settings
 
 logger = logging.getLogger(__name__)
+
+
+# trender accepts at most this many item ids per lookup / collector run.
+MAX_ITEM_IDS = 5000
 
 
 class TrenderPushError(Exception):
@@ -99,8 +108,48 @@ class TrenderClient:
             "/api/track-record/calls", {"calls": calls}, f"{len(calls)} call(s)"
         )
 
+    # ------------------------------------------------------------------ #
+    # Collector runs / shared item ledger / freshness
+    # ------------------------------------------------------------------ #
+    async def get_freshness(self) -> Dict[str, Any]:
+        """``GET /api/track-record/freshness``: per channel, when it was last collected OK."""
+        return await self._request_with_retry(
+            "GET", "/api/track-record/freshness", None, "freshness request"
+        )
+
+    async def lookup_items(self, source: str, channel: str, item_ids: List[str]) -> Set[str]:
+        """The ids among ``item_ids`` any collector already processed for this channel.
+
+        Sent in chunks of at most ``MAX_ITEM_IDS``. Raises :class:`TrenderPushError` when
+        trender cannot answer (the caller decides whether to go on without it).
+        """
+        known: Set[str] = set()
+        ids = list(dict.fromkeys(i for i in item_ids if i))
+        for start in range(0, len(ids), MAX_ITEM_IDS):
+            chunk = ids[start:start + MAX_ITEM_IDS]
+            response = await self._post_with_retry(
+                "/api/track-record/collector-items/lookup",
+                {"source": source, "channel": channel, "item_ids": chunk},
+                f"lookup of {len(chunk)} item id(s) for {source}:{channel}",
+            )
+            known.update(str(i) for i in (response or {}).get("known") or [])
+        return known
+
+    async def post_collector_run(self, run: Dict[str, Any]) -> Dict[str, Any]:
+        """``POST /api/track-record/collector-runs``: record one collection run."""
+        return await self._post_with_retry(
+            "/api/track-record/collector-runs", run,
+            f"{run.get('status')} collector run for {run.get('source')}:{run.get('channel')}",
+        )
+
     async def _post_with_retry(self, path: str, payload: Dict[str, Any], label: str) -> Dict[str, Any]:
-        """POST ``payload`` to ``base_url + path``.
+        """POST ``payload`` to ``base_url + path`` (see :meth:`_request_with_retry`)."""
+        return await self._request_with_retry("POST", path, payload, label)
+
+    async def _request_with_retry(
+        self, method: str, path: str, payload: Optional[Dict[str, Any]], label: str
+    ) -> Dict[str, Any]:
+        """Send ``payload`` to ``base_url + path``.
 
         Transport errors and HTTP 5xx are retried with exponential backoff; a 4xx
         is the server rejecting the batch and fails fast.
@@ -112,10 +161,16 @@ class TrenderClient:
         last_status: Optional[int] = None  # HTTP status of the last 5xx; None for transport errors
         for attempt in range(self.max_retries + 1):
             try:
-                response = await self._post(url, payload)
+                if method == "GET":
+                    response = await self._get(url)
+                else:
+                    response = await self._post(url, payload)
                 response.raise_for_status()
                 data = response.json()
-                logger.info("Pushed %s to trender: %s", label, url)
+                if method == "GET":
+                    logger.info("Fetched %s from trender: %s", label, url)
+                else:
+                    logger.info("Pushed %s to trender: %s", label, url)
                 return data
             except (httpx.TransportError, httpx.TimeoutException) as e:
                 last_error = last_reason = describe_error(e, self.timeout)
@@ -134,13 +189,13 @@ class TrenderClient:
             if attempt < self.max_retries:
                 delay = self.backoff_base * (2 ** attempt)
                 logger.warning(
-                    "Push of %s to %s failed (attempt %d/%d): %s; retrying in %.1fs",
+                    "Sending %s to %s failed (attempt %d/%d): %s; retrying in %.1fs",
                     label, url, attempt + 1, self.max_retries + 1, last_error, delay,
                 )
                 await asyncio.sleep(delay)
             else:
                 logger.error(
-                    "Push of %s to %s failed after %d attempts: %s",
+                    "Sending %s to %s failed after %d attempts: %s",
                     label, url, attempt + 1, last_error,
                 )
 
@@ -148,6 +203,13 @@ class TrenderClient:
             f"Failed to push {label} to {url} after {self.max_retries + 1} attempts: {last_error}",
             status_code=last_status, reason=last_reason,
         )
+
+    async def _get(self, url: str) -> httpx.Response:
+        """Perform the GET, using an injected client if provided else a fresh one."""
+        if self._client is not None:
+            return await self._client.get(url, headers=self._headers())
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            return await client.get(url, headers=self._headers())
 
     async def _post(self, url: str, payload: Dict[str, Any]) -> httpx.Response:
         """Perform the POST, using an injected client if provided else a fresh one."""

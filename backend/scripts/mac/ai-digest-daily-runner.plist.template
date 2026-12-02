@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  ai-digest daily runner: a launchd user agent that runs `python -m src.daily_runner` once a day.
+  Rendered by install.sh (every placeholder is filled in and XML-escaped); do not load this template.
+  The trender ingest token is NOT in here: the runner reads it from TRENDER_INGEST_TOKEN_FILE.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>${LABEL}</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>${PYTHON}</string>
+        <string>-m</string>
+        <string>src.daily_runner</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>${BACKEND_DIR}</string>
+
+    <!-- Once every 24 hours at HOUR:MINUTE local time; a run missed while asleep starts on wake. -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>${HOUR}</integer>
+        <key>Minute</key>
+        <integer>${MINUTE}</integer>
+    </dict>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>${PATH_VALUE}</string>
+        <key>PYTHONPATH</key>
+        <string>${PYTHONPATH_VALUE}</string>
+        <key>DATABASE_URL</key>
+        <string>${DATABASE_URL}</string>
+        <key>TRENDER_BASE_URL</key>
+        <string>${TRENDER_BASE_URL}</string>
+        <key>TRENDER_INGEST_TOKEN_FILE</key>
+        <string>${TOKEN_FILE}</string>
+        <key>TELEGRAM_SESSION_PATH</key>
+        <string>${TELEGRAM_SESSION_PATH}</string>
+        <key>LLM_PROVIDERS</key>
+        <string>claude_code</string>
+        <key>DAILY_RUNNER_SOURCES</key>
+        <string>${SOURCES}</string>
+        <key>LOG_DIR</key>
+        <string>${LOG_DIR}</string>
+        <key>FEEDER_ENABLED</key>
+        <string>false</string>
+    </dict>
+
+    <!-- The runner writes its own run log and summary to LOG_DIR; these only catch crashes. -->
+    <key>StandardOutPath</key>
+    <string>${LOG_DIR}/launchd-daily-runner.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>${LOG_DIR}/launchd-daily-runner.err.log</string>
+</dict>
+</plist>

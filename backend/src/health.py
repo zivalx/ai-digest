@@ -15,6 +15,9 @@ Checks:
               (expired key, no credit).
   push        no mention has been waiting for trender longer than the feeder limit
               (wrong or unset token, trender down).
+  standby     the track-record standby's state (``standby: disabled | idle | covering
+              <channels> | budget reached``) and today's estimated LLM spend. Always ok: covering
+              stale channels is the standby doing its job, and staleness pages from trender.
 Details never include error text or other data: the route is reachable without credentials.
 """
 from datetime import datetime, timedelta, timezone
@@ -65,9 +68,10 @@ async def deep_health(
             checks["feeder"] = await _feeder_check(db, settings, now, started_at)
             checks["extraction"] = await _extraction_check(db)
             checks["push"] = await _push_check(db, settings, now)
+            checks["standby"] = await _standby_check(db, settings, now)
     except Exception:  # noqa: BLE001 - report, never raise from a health route
         checks["database"] = _check(False, "unreachable")
-        for name in ("feeder", "extraction", "push"):
+        for name in ("feeder", "extraction", "push", "standby"):
             checks.setdefault(name, _check(True, "skipped, database down"))
         return {"status": "down", "checks": checks}
 
@@ -154,3 +158,22 @@ async def _push_check(db, settings: FeederSettings, now: datetime):
     if count:
         return _check(False, f"{count} mention(s) have been waiting for trender for over {_hours(_limit(settings))}")
     return _check(True, "no mentions waiting for trender")
+
+
+async def _standby_check(db, settings: FeederSettings, now: datetime):
+    from .models import LlmDailySpend
+    from .services.standby_service import last_state
+
+    if not settings.track_record_standby_enabled:
+        return _check(True, "standby: disabled")
+    row = await db.get(LlmDailySpend, now.astimezone(timezone.utc).strftime("%Y-%m-%d"))
+    spent = float(row.usd) if row is not None else 0.0
+    budget = settings.llm_daily_budget_usd
+    state = last_state()
+    if spent >= budget or state["state"] == "budget reached":
+        label = "budget reached"
+    elif state["state"] == "covering":
+        label = "covering " + ", ".join(state["channels"])
+    else:
+        label = "idle"
+    return _check(True, f"standby: {label} (${spent:.2f} of ${budget:.2f} LLM budget used today)")

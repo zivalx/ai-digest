@@ -109,10 +109,11 @@ TR_MENTION_COLUMNS = {
 
 def test_single_head_and_track_record_chain():
     script = ScriptDirectory.from_config(_config())
-    assert script.get_heads() == ["f7b9d1e3a5c7"]
+    assert script.get_heads() == ["a1c3e5f7b9d2"]
     assert script.get_revision("d4f6b8c0e2a4").down_revision == "d41b7a90c2f1"
     chain = [r.revision for r in script.walk_revisions("base", "heads")]
-    assert chain == ["f7b9d1e3a5c7", "e5a7c9d1f3b5", "d4f6b8c0e2a4", "d41b7a90c2f1", "c8e07325e3a6"]
+    assert chain == ["a1c3e5f7b9d2", "f7b9d1e3a5c7", "e5a7c9d1f3b5", "d4f6b8c0e2a4",
+                     "d41b7a90c2f1", "c8e07325e3a6"]
 
 
 def test_fresh_database_has_track_record_schema(tmp_path, monkeypatch):
@@ -153,5 +154,29 @@ def test_deployed_database_at_d41b_gains_track_record_schema(tmp_path, monkeypat
         assert "track_record_processed" in insp.get_table_names()
         with engine.connect() as conn:
             assert conn.execute(sa.text("select version_num from alembic_version")).scalar_one() == _head()
+    finally:
+        engine.dispose()
+
+
+def test_database_at_f7b9_gains_the_llm_daily_spend_table(tmp_path, monkeypatch):
+    """The server database before the standby: stamped f7b9d1e3a5c7, no spend table."""
+    from src.models import Base
+
+    db_file = tmp_path / "pre_standby.db"
+    engine = sa.create_engine(f"sqlite:///{db_file}")
+    Base.metadata.create_all(engine)
+    with engine.begin() as conn:
+        conn.execute(sa.text("drop table llm_daily_spend"))
+        conn.execute(sa.text("create table alembic_version (version_num varchar(32) primary key)"))
+        conn.execute(sa.text("insert into alembic_version values ('f7b9d1e3a5c7')"))
+    engine.dispose()
+
+    _upgrade(monkeypatch, db_file)
+    _upgrade(monkeypatch, db_file)  # idempotent
+
+    engine, insp = _inspect(db_file)
+    try:
+        assert {"day", "usd", "input_tokens", "items"} <= {
+            c["name"] for c in insp.get_columns("llm_daily_spend")}
     finally:
         engine.dispose()

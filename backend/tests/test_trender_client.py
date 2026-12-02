@@ -228,3 +228,89 @@ def test_push_batch_size_and_log_dir_settings(monkeypatch):
     assert s.trender_push_batch_size == 10 and s.log_dir == "/data/logs"
     monkeypatch.setenv("TRENDER_PUSH_BATCH_SIZE", "0")
     assert get_settings().trender_push_batch_size == 50
+
+
+# --- collector-run contract: freshness, item lookup, run posting --------------------------
+
+@pytest.mark.asyncio
+async def test_get_freshness_is_a_get_on_the_contract_path():
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["method"] = request.method
+        captured["url"] = str(request.url)
+        return httpx.Response(200, json={"stale_after_hours": 36, "channels": []})
+
+    client = _client_with(handler, ingest_token=None)
+    assert await client.get_freshness() == {"stale_after_hours": 36, "channels": []}
+    assert captured == {"method": "GET", "url": "http://trender.test/api/track-record/freshness"}
+
+
+@pytest.mark.asyncio
+async def test_lookup_items_sends_the_channel_and_chunks_of_5000_with_the_token():
+    bodies, auths = [], []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "http://trender.test/api/track-record/collector-items/lookup"
+        body = json.loads(request.content)
+        bodies.append(body)
+        auths.append(request.headers.get("Authorization"))
+        return httpx.Response(200, json={"known": [i for i in body["item_ids"] if i.endswith("7")]})
+
+    client = _client_with(handler, ingest_token="tok")
+    ids = [f"NoamGil:{n}" for n in range(6001)]
+    known = await client.lookup_items("telegram", "NoamGil", ids)
+
+    assert [len(b["item_ids"]) for b in bodies] == [5000, 1001]
+    assert {(b["source"], b["channel"]) for b in bodies} == {("telegram", "NoamGil")}
+    assert auths == ["Bearer tok", "Bearer tok"]
+    assert known == {i for i in ids if i.endswith("7")}
+
+
+@pytest.mark.asyncio
+async def test_lookup_of_nothing_sends_nothing():
+    def handler(request):  # pragma: no cover - must not be called
+        raise AssertionError("no request expected")
+
+    assert await _client_with(handler).lookup_items("youtube", "X", []) == set()
+
+
+@pytest.mark.asyncio
+async def test_post_collector_run_posts_the_body_as_is():
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"recorded": True, "new_item_ids": 2})
+
+    run = {"collector": "mac", "source": "telegram", "channel": "NoamGil", "status": "ok",
+           "item_ids": ["NoamGil:1", "NoamGil:2"]}
+    resp = await _client_with(handler, ingest_token="t").post_collector_run(run)
+    assert resp == {"recorded": True, "new_item_ids": 2}
+    assert captured["url"] == "http://trender.test/api/track-record/collector-runs"
+    assert captured["body"] == run
+
+
+@pytest.mark.asyncio
+async def test_unmapped_channel_run_fails_fast_with_its_status():
+    def handler(request):
+        return httpx.Response(422, json={"detail": "unmapped channel"})
+
+    with pytest.raises(TrenderPushError) as err:
+        await _client_with(handler).post_collector_run({"source": "youtube", "channel": "?"})
+    assert err.value.status_code == 422
+
+
+def test_token_can_come_from_a_file(tmp_path, monkeypatch):
+    token_file = tmp_path / "token"
+    token_file.write_text("from-file\n")
+    monkeypatch.delenv("TRENDER_INGEST_TOKEN", raising=False)
+    monkeypatch.setenv("TRENDER_INGEST_TOKEN_FILE", str(token_file))
+    assert TrenderClient(base_url="http://t").ingest_token == "from-file"
+
+    monkeypatch.setenv("TRENDER_INGEST_TOKEN_FILE", str(tmp_path / "missing"))
+    assert TrenderClient(base_url="http://t").ingest_token is None
+
+    monkeypatch.setenv("TRENDER_INGEST_TOKEN", "from-env")  # the variable wins
+    assert TrenderClient(base_url="http://t").ingest_token == "from-env"
