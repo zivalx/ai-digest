@@ -22,12 +22,13 @@ invalid (400/413/422) is split down to single calls, any other failure (401, 503
 track-record cycles for ``BACKLOG_MAX_AGE_DAYS``. A single call trender refuses
 as invalid is not retried.
 
-Wiring into app startup is guarded by ``FEEDER_ENABLED`` (default false).
+Wiring into app startup is guarded by ``FEEDER_ENABLED`` (default false). Each tick also runs
+the track-record standby (``standby_service``, off unless ``TRACK_RECORD_STANDBY_ENABLED``).
 """
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from sqlalchemy import or_, select
 
@@ -193,6 +194,7 @@ class SchedulerService:
         self.interval_seconds = interval_seconds or get_settings().feeder_interval_seconds
         self.timeframe_days = timeframe_days
         self.scheduler = None
+        self._standby = None
 
     # ------------------------------------------------------------------ #
     # Lazily-built dependencies (avoid needing API keys at import time)
@@ -254,7 +256,21 @@ class SchedulerService:
                 await self.run_finance_cycle(config)
             except Exception as e:  # noqa: BLE001 - one source must not kill the tick
                 logger.error("Finance cycle failed for config %s: %s", config.name, e, exc_info=True)
+        await self.run_standby()
         await self.drain_backlog()
+
+    async def run_standby(self) -> None:
+        """Collect stale track-record channels while the Mac runner is not reporting.
+
+        Off unless ``TRACK_RECORD_STANDBY_ENABLED`` (see ``standby_service``). Never raises.
+        """
+        try:
+            if self._standby is None:
+                from .standby_service import StandbyService
+                self._standby = StandbyService(self)
+            await self._standby.tick()
+        except Exception as e:  # noqa: BLE001 - the tick must survive a standby failure
+            logger.error("Standby failed: %s", e, exc_info=True)
 
     async def drain_backlog(self) -> Dict[str, int]:
         """Push mentions and calls still waiting for trender, independent of any source.
@@ -301,6 +317,9 @@ class SchedulerService:
         spec_overrides: Optional[Dict[str, Any]] = None,
         cutoff: Optional[datetime] = None,
         cycle_prefix: str = "finance-feeder",
+        prefilter: Optional[Callable[[List[Dict[str, Any]]], Awaitable[Tuple[list, list]]]] = None,
+        detail: Optional[Dict[str, Any]] = None,
+        started_at: Optional[datetime] = None,
     ) -> Tuple[Cycle, Dict[str, int]]:
         """
         One feeder cycle, returning ``(cycle, stats)``.
@@ -314,6 +333,14 @@ class SchedulerService:
         Ledger rule: an item is written to the processed-item ledger only after its
         mentions were stored, and never when the collector failed on it or the LLM call
         for it failed. Those items are picked up again by the next run.
+
+        ``prefilter(new_items)`` (the daily runner and the standby) runs after the local
+        ledger filter and returns ``(to_extract, known_elsewhere)``: ``known_elsewhere``
+        items (another collector processed them) are ledgered without extraction, and items
+        in neither list (e.g. over the LLM budget) are left for a later run. ``detail``, when
+        given, is filled with the item ids per outcome (``processed_ids``, ``failed_ids``,
+        ``deferred_ids``, ``known_elsewhere_ids``) and ``calls_sent`` (this cycle's calls
+        trender took).
         """
         days = timeframe_days or self.timeframe_days
         collect_spec = {**(source_config.collect_spec or {}), **(spec_overrides or {})}
@@ -329,7 +356,7 @@ class SchedulerService:
                     "purpose": "finance",
                     "timeframe_days": days,
                 },
-                started_at=datetime.now(timezone.utc),
+                started_at=started_at or datetime.now(timezone.utc),
             )
             db.add(cycle)
             await db.commit()
@@ -338,26 +365,33 @@ class SchedulerService:
 
             try:
                 # 1-3. Collect, drop failed / out-of-window items, filter against the ledger.
+                usable: List[Dict[str, Any]] = []
                 result, new_items = await self._collect_new(
-                    db, source_config, collect_spec, days, cutoff, stats, exclude_cycle_id=cycle.id
+                    db, source_config, collect_spec, days, cutoff, stats, exclude_cycle_id=cycle.id,
+                    usable_out=usable,
                 )
                 source_type = source_config.source_type
                 logger.info(
                     "Cycle %s: %d collected, %d new after filters",
                     cycle.id, stats["collected"], len(new_items),
                 )
+                to_extract, known_elsewhere = new_items, []
+                if prefilter is not None:
+                    to_extract, known_elsewhere = await prefilter(new_items)
+                    stats["known_elsewhere"] = len(known_elsewhere)
+                    stats["deferred"] = len(new_items) - len(to_extract) - len(known_elsewhere)
 
                 # 4. Extract picks from new items.
                 cycle.status = CycleStatus.SUMMARIZING  # reused lifecycle state = "extracting/pushing"
                 await db.commit()
 
-                extraction_items = [self._to_extraction_item(it, source_type) for it in new_items]
+                extraction_items = [self._to_extraction_item(it, source_type) for it in to_extract]
                 mentions = await self.extraction_service.extract(extraction_items)
                 stats["mentions_found"] = len(mentions)
                 # Positions (in the list handed to extract) whose LLM call failed.
                 failed_idx = {
                     i for i in (getattr(self.extraction_service, "last_failed_indexes", None) or [])
-                    if 0 <= i < len(new_items)
+                    if 0 <= i < len(to_extract)
                 }
                 stats["extraction_failed"] = len(failed_idx)
 
@@ -371,7 +405,8 @@ class SchedulerService:
                     pending_calls = await self._attach_calls(db, mentions, origin="feeder")
 
                 # 6. Record the ledger (ids only, after the mentions are safe in the DB).
-                ledger = [_slim(it) for i, it in enumerate(new_items) if i not in failed_idx]
+                ledger = [_slim(it) for i, it in enumerate(to_extract) if i not in failed_idx]
+                ledger += [_slim(it) for it in known_elsewhere]
                 db.add(CollectedData(
                     cycle_id=cycle.id,
                     source_type=source_type,
@@ -388,6 +423,12 @@ class SchedulerService:
                 if source_config.track_record:
                     # 8. Push calls: this cycle's plus earlier ones still unpushed (same rules).
                     self._apply_call_stats(stats, await self._push_calls(db, pending_calls))
+
+                if detail is not None:
+                    self._fill_detail(
+                        detail, source_type, usable, to_extract, known_elsewhere, new_items,
+                        failed_idx, pending_calls,
+                    )
 
                 cycle.status = CycleStatus.COMPLETED
                 cycle.completed_at = datetime.now(timezone.utc)
@@ -410,8 +451,33 @@ class SchedulerService:
             await db.refresh(cycle)
             return cycle, stats
 
-    async def _collect_new(self, db, source_config, collect_spec, days, cutoff, stats, exclude_cycle_id=None):
-        """Collect, then keep only items worth extracting. Returns ``(result, new_items)``."""
+    def _fill_detail(self, detail, source_type, usable, to_extract, known_elsewhere, new_items,
+                     failed_idx, pending_calls) -> None:
+        """Item ids per outcome for the collector-run report (see ``run_cycle_with_stats``)."""
+        def ids(items):
+            return [i for i in (self._item_id(it, source_type) for it in items) if i is not None]
+
+        failed = ids(it for i, it in enumerate(to_extract) if i in failed_idx)
+        handled = {id(it) for it in to_extract} | {id(it) for it in known_elsewhere}
+        deferred = ids(it for it in new_items if id(it) not in handled)
+        not_processed = set(failed) | set(deferred)
+        detail["failed_ids"] = failed
+        detail["deferred_ids"] = deferred
+        detail["known_elsewhere_ids"] = ids(known_elsewhere)
+        # Every usable item in the window that is now done: extracted here, skipped as known
+        # (locally or by another collector), or without text (extraction skips those).
+        detail["processed_ids"] = list(dict.fromkeys(
+            i for i in ids(usable) if i not in not_processed))
+        detail["calls_sent"] = sum(1 for row in pending_calls if row.pushed_calls_to_trender)
+        detail["channels"] = [it.get("channel") for it in usable if isinstance(it, dict)]
+
+    async def _collect_new(self, db, source_config, collect_spec, days, cutoff, stats,
+                           exclude_cycle_id=None, usable_out: Optional[list] = None):
+        """Collect, then keep only items worth extracting. Returns ``(result, new_items)``.
+
+        ``usable_out``, when given, receives every in-window item the collector did not fail on
+        (new or already seen).
+        """
         source_type = source_config.source_type
         result = await self.orchestrator.collect(
             source_type=source_type,
@@ -431,6 +497,8 @@ class SchedulerService:
                 stats["out_of_window"] += 1
                 continue
             usable.append(it)
+        if usable_out is not None:
+            usable_out.extend(usable)
 
         seen = await self._seen_ids(db, source_type, exclude_cycle_id=exclude_cycle_id)
         new_items = [it for it in usable if self._item_id(it, source_type) not in seen]

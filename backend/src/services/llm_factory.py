@@ -62,7 +62,9 @@ SUPPORTED_PROVIDERS = tuple(_DEFAULT_MODELS.keys())
 def _require_api_key(provider: str) -> str:
     """Read the provider's API key from env, raising a clear error if unset."""
     env_var = _API_KEY_ENV[provider]
-    api_key = os.getenv(env_var)
+    from ..config import secret_env
+
+    api_key = secret_env(env_var)
     if not api_key:
         raise ValueError(
             f"{env_var} environment variable not set (required for provider={provider!r})"

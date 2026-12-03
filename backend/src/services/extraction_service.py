@@ -282,9 +282,10 @@ class ExtractionService:
         """
         from src.services.claude_code_llm import PROVIDER as CLAUDE_CODE, claude_code_available
         from src.services.llm_factory import _API_KEY_ENV
+        from src.config import secret_env
 
         def usable(p: str) -> bool:
-            return claude_code_available() if p == CLAUDE_CODE else bool(os.getenv(_API_KEY_ENV[p]))
+            return claude_code_available() if p == CLAUDE_CODE else bool(secret_env(_API_KEY_ENV[p]))
 
         providers = self._parse_providers()
         # A provider without an API key (or, for claude_code, without the CLI)
