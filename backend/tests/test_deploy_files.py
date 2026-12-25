@@ -75,8 +75,8 @@ def test_dockerfile_copies_only_paths_that_exist():
     text = (REPO / "backend" / "Dockerfile").read_text()
     for src in re.findall(r"^COPY (?:--\S+ )*(\S+(?: \S+)*?) \S+$", text, re.M):
         for part in src.split():
-            if part.startswith("backend/collectors_src") or part.startswith("/"):
-                continue  # created by deploy.sh / a path inside another build stage
+            if part.startswith("/"):
+                continue  # a path inside another build stage
             assert (REPO / part.rstrip("/")).exists(), part
     assert "alembic upgrade head" in text
     assert "--proxy-headers" in text
@@ -87,13 +87,24 @@ def test_dockerignore_keeps_secrets_out_of_the_context():
     lines = (REPO / ".dockerignore").read_text().splitlines()
     for pattern in ("**/.env", "**/.env.*", "**/*.session"):
         assert pattern in lines
-    assert "backend/collectors_src" not in lines  # the build needs it
 
 
-def test_requirements_do_not_pull_the_wrong_connectors_package():
-    reqs = [l for l in (REPO / "backend" / "requirements.txt").read_text().splitlines()
+def test_requirements_pin_connectors_to_the_collectors_tag():
+    # A direct URL: the "connectors" package on PyPI is a different project.
+    reqs = [l.strip() for l in (REPO / "backend" / "requirements.txt").read_text().splitlines()
             if l.strip() and not l.lstrip().startswith("#")]
-    assert not [l for l in reqs if l.lower().startswith("connectors")]
+    (line,) = [l for l in reqs if l.lower().startswith("connectors")]
+    assert line == ("connectors[reddit,telegram,youtube,twitter,gnews,pytrends] @ "
+                    "https://github.com/zivalx/collectors/archive/refs/tags/v0.2.0.tar.gz")
+    assert "@ https://github.com/zivalx/collectors/archive/refs/tags/v" in line
+    assert line.endswith(".tar.gz")
+    extras = line.split("[", 1)[1].split("]", 1)[0].split(",")
+    assert set(extras) >= {"reddit", "telegram", "youtube", "twitter", "gnews", "pytrends"}
+
+
+def test_dockerfile_does_not_copy_a_collectors_checkout():
+    assert "collectors_src" not in (REPO / "backend" / "Dockerfile").read_text()
+    assert "collectors_src" not in (REPO / "deploy.sh").read_text()
 
 
 def test_env_template_lists_every_variable_the_code_reads():
@@ -149,7 +160,7 @@ def _download_runs():
 
 def test_every_download_run_mounts_the_optional_corp_ca_secret():
     runs = _download_runs()
-    assert len(runs) == 3, runs  # npm ci, requirements.txt, collectors
+    assert len(runs) == 2, runs  # npm ci, requirements.txt
     for ln in runs:
         assert "--mount=type=secret,id=corp_ca,required=false" in ln
         assert "/run/secrets/corp_ca" in ln
