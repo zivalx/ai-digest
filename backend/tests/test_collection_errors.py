@@ -8,6 +8,7 @@ import sys
 import types
 from datetime import datetime, timedelta, timezone
 
+import connectors
 import pytest
 from connectors import (
     AuthFailed,
@@ -85,6 +86,15 @@ def test_classify_exception():
     assert classify_exception(TimeoutError()) == "Timeout"
     assert classify_exception(CollectionError("x", kind="Blocked")) == "Blocked"
     assert classify_exception(KeyError("x")) == "Unexpected"
+
+
+@pytest.mark.parametrize("error, kind", [
+    (connectors.AuthenticationError("bad token"), "AuthFailed"),
+    (connectors.RateLimitError("slow down"), "RateLimited"),
+    (connectors.DataFetchError("nope"), "Unexpected"),
+], ids=["AuthenticationError", "RateLimitError", "DataFetchError"])
+def test_classify_legacy_base_classes(error, kind):
+    assert classify_exception(error) == kind
 
 
 @pytest.mark.asyncio

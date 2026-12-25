@@ -462,7 +462,10 @@ class SchedulerService:
                 cycle.error_message = str(e)
                 cycle.completed_at = datetime.now(timezone.utc)
                 await db.commit()
-                logger.error("Cycle %s failed: %s", cycle_id, e, exc_info=True)
+                # A cooling source is expected while its breaker is open: no traceback.
+                cooling = isinstance(e, CollectionError) and e.kind == "SourceCoolingDown"
+                logger.log(logging.WARNING if cooling else logging.ERROR,
+                           "Cycle %s failed: %s", cycle_id, e, exc_info=not cooling)
                 raise
 
             await db.refresh(cycle)

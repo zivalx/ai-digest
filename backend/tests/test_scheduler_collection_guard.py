@@ -206,3 +206,22 @@ async def test_tick_logs_a_cooling_source_without_a_traceback(
     record, = [r for r in caplog.records
                if r.getMessage().startswith("Finance cycle failed for config TG")]
     assert record.levelno == level and bool(record.exc_info) is traceback
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind, level, traceback", [
+    ("SourceCoolingDown", logging.WARNING, False),
+    ("RateLimited", logging.ERROR, True),
+])
+async def test_failed_cycle_log_has_no_traceback_for_a_cooling_source(
+        session_factory, caplog, kind, level, traceback):
+    cfg = await add_config(session_factory)
+    error = CollectionError("telegram: no", source_type="telegram", kind=kind)
+    svc = service(session_factory, FakeOrchestrator(fail=error))
+    with caplog.at_level(logging.WARNING, logger=SCHEDULER_LOGGER):
+        with pytest.raises(CollectionError):
+            await svc.run_cycle_with_stats(cfg)
+    [record] = [r for r in caplog.records
+                if r.getMessage().startswith("Cycle ") and " failed: " in r.getMessage()]
+    assert record.levelno == level
+    assert bool(record.exc_info) is traceback

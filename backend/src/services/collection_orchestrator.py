@@ -9,9 +9,12 @@ Architecture:
 
 Error vocabulary: apart from UnsupportedSourceError, `collect` raises only
 CollectionError. Its `kind` is one of SOURCE_ERROR_KINDS (the shared class names
-in `connectors`), "MissingCredentials", "Timeout" or "Unexpected". GNews and
-PyTrends report failures as a result instead of raising, so their kind is read
-from the library's source status.
+in `connectors`), "MissingCredentials", "Timeout" or "Unexpected". The library's
+legacy AuthenticationError and RateLimitError count as "AuthFailed" and
+"RateLimited". GNews and PyTrends report failures as a result instead of raising:
+GNews' kind is read from the library's source status. PyTrends has no breaker (so
+no status) in 0.2.0: its failure is "SourceCoolingDown" if the error text says
+"is cooling down", else "Unexpected".
 
 In connectors 0.2.0 the Telegram, Reddit and YouTube collectors swallow
 per-channel errors: such a failure looks like an empty result here, and empties
@@ -72,6 +75,11 @@ def classify_exception(exc: BaseException) -> str:
     for kind in SOURCE_ERROR_KINDS:
         if isinstance(exc, getattr(connectors, kind)):
             return kind
+    # Legacy base classes, raised directly; checked after the shared subclasses.
+    if isinstance(exc, connectors.AuthenticationError):
+        return "AuthFailed"
+    if isinstance(exc, connectors.RateLimitError):
+        return "RateLimited"
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
         return "Timeout"
     return "Unexpected"

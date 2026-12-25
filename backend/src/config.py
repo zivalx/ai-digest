@@ -38,7 +38,7 @@ class FeederSettings:
     llm_usd_per_mtok: float = 3.0
     # Outer limit on one collection in the feeder cycle; 0 = no limit.
     collection_timeout_seconds: float = 7200.0
-    # Collector sources whose breaker degrades /health/deep, comma-separated; empty = none.
+    # Collector sources that degrade /health/deep while cooling down, comma-separated; empty = none.
     health_critical_sources: str = ""
 
 

@@ -120,7 +120,8 @@ async def health_check():
 
 @app.get("/health/deep")
 async def health_deep():
-    """Deep health for the zivalx-ops watchdog: database, feeder age, extraction, push backlog.
+    """Deep health for the zivalx-ops watchdog: database, feeder age, extraction, push backlog,
+    standby and sources.
 
     Looked up on the module at call time so tests can replace ``src.health.deep_health``.
     """

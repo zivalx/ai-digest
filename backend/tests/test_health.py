@@ -294,14 +294,43 @@ async def test_non_ok_sources_are_listed_by_name(session_factory):
 
 
 @pytest.mark.asyncio
-async def test_critical_source_down_degrades(session_factory):
+async def test_critical_source_cooling_down_degrades(session_factory):
     result = await _health(
-        session_factory, settings=_settings(critical=" Telegram , youtube"),
-        sources_loader=_loader(_status("telegram", SourceState.DOWN, consecutive_failures=2)))
-    assert result["checks"]["sources"] == {"ok": False, "detail": "telegram: down"}
+        session_factory, settings=_settings(critical=" Gnews , twitter"),
+        sources_loader=_loader(_status("gnews", SourceState.COOLING_DOWN, consecutive_failures=3),
+                               _status("twitter")))
+    assert result["checks"]["sources"] == {"ok": False, "detail": "gnews: cooling_down"}
     assert result["sources"][0]["critical"] is True
     assert result["status"] == "degraded"
     assert status_code_for(result) == 200
+
+
+@pytest.mark.asyncio
+async def test_critical_source_with_one_failure_is_listed_but_does_not_degrade(session_factory):
+    result = await _health(
+        session_factory, settings=_settings(critical="gnews"),
+        sources_loader=_loader(_status("gnews", SourceState.DOWN, consecutive_failures=1)))
+    assert result["checks"]["sources"] == {"ok": True, "detail": "gnews: down"}
+    assert result["sources"][0]["critical"] is True
+    assert result["status"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_critical_name_without_a_status_is_listed_but_does_not_degrade(session_factory):
+    result = await _health(
+        session_factory, settings=_settings(critical="Twitter, telegram,,gnews"),
+        sources_loader=_loader(_status("gnews")))
+    assert result["checks"]["sources"] == {
+        "ok": True, "detail": "telegram: no status; twitter: no status"}
+    assert [s["source"] for s in result["sources"]] == ["gnews"]
+    assert result["status"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_critical_name_is_listed_when_no_source_has_a_status(session_factory):
+    result = await _health(session_factory, settings=_settings(critical="gnews"))
+    assert result["checks"]["sources"] == {"ok": True, "detail": "gnews: no status"}
+    assert result["status"] == "ok"
 
 
 @pytest.mark.asyncio
@@ -315,7 +344,7 @@ async def test_sources_never_include_error_text(session_factory):
 @pytest.mark.asyncio
 async def test_no_sources_yet(session_factory):
     result = await _health(session_factory)
-    assert result["checks"]["sources"] == {"ok": True, "detail": "no sources used yet"}
+    assert result["checks"]["sources"] == {"ok": True, "detail": "no breaker-guarded source used yet"}
     assert result["sources"] == []
 
 
@@ -348,5 +377,5 @@ async def test_sources_come_from_the_collectors_registry_by_default(session_fact
 def test_critical_sources_come_from_the_environment(monkeypatch):
     monkeypatch.delenv("HEALTH_CRITICAL_SOURCES", raising=False)
     assert get_settings().health_critical_sources == ""
-    monkeypatch.setenv("HEALTH_CRITICAL_SOURCES", "telegram,youtube")
-    assert get_settings().health_critical_sources == "telegram,youtube"
+    monkeypatch.setenv("HEALTH_CRITICAL_SOURCES", "gnews,twitter")
+    assert get_settings().health_critical_sources == "gnews,twitter"
