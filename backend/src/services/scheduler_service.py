@@ -25,6 +25,7 @@ as invalid is not retried.
 Wiring into app startup is guarded by ``FEEDER_ENABLED`` (default false). Each tick also runs
 the track-record standby (``standby_service``, off unless ``TRACK_RECORD_STANDBY_ENABLED``).
 """
+import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -37,7 +38,7 @@ from ..config import get_settings
 from ..database import AsyncSessionLocal
 from ..models import Cycle, CollectedData, ExtractedMention, SourceConfig
 from ..models.cycle import CycleStatus
-from .collection_orchestrator import CollectionOrchestrator
+from .collection_orchestrator import CollectionError, CollectionOrchestrator
 from .extraction_service import ExtractionService
 from .timestamps import normalize_published
 from .trender_client import TrenderClient, TrenderPushError
@@ -54,6 +55,13 @@ BACKLOG_MAX_ROWS = 500
 # good ones still go through. Any other error (401 wrong token, 503 not configured, 5xx,
 # no connection) is not about the content, so the loop stops and tries again next cycle.
 SPLITTABLE_HTTP_STATUS = (400, 413, 422)
+# An empty collection is suspicious: some collectors skip a failing channel and return nothing.
+# These source types should always find something for what they are asked to fetch ...
+ALWAYS_EXPECT_DATA = ("gnews", "pytrends", "twitter", "reddit")
+_SPEC_TARGETS = ("channels", "subreddits", "query", "keywords")
+# ... others only if one of this many latest completed cycles of the same channels had items.
+EMPTY_HISTORY_RUNS = 3
+EMPTY_HISTORY_SCANNED = 200
 
 
 def not_permanently_refused(column=None):
@@ -186,6 +194,7 @@ class SchedulerService:
         trender_client: Optional[TrenderClient] = None,
         interval_seconds: Optional[int] = None,
         timeframe_days: int = 7,
+        collection_timeout_seconds: Optional[float] = None,
     ):
         self.session_factory = session_factory or AsyncSessionLocal
         self.orchestrator = orchestrator or CollectionOrchestrator()
@@ -193,6 +202,10 @@ class SchedulerService:
         self._trender_client = trender_client
         self.interval_seconds = interval_seconds or get_settings().feeder_interval_seconds
         self.timeframe_days = timeframe_days
+        self.collection_timeout_seconds = (
+            get_settings().collection_timeout_seconds
+            if collection_timeout_seconds is None else collection_timeout_seconds
+        )
         self.scheduler = None
         self._standby = None
 
@@ -255,7 +268,11 @@ class SchedulerService:
             try:
                 await self.run_finance_cycle(config)
             except Exception as e:  # noqa: BLE001 - one source must not kill the tick
-                logger.error("Finance cycle failed for config %s: %s", config.name, e, exc_info=True)
+                # A cooling source is expected while its breaker is open: no traceback.
+                cooling = isinstance(e, CollectionError) and e.kind == "SourceCoolingDown"
+                logger.log(logging.WARNING if cooling else logging.ERROR,
+                           "Finance cycle failed for config %s: %s", config.name, e,
+                           exc_info=not cooling)
         await self.run_standby()
         await self.drain_backlog()
 
@@ -368,7 +385,7 @@ class SchedulerService:
                 usable: List[Dict[str, Any]] = []
                 result, new_items = await self._collect_new(
                     db, source_config, collect_spec, days, cutoff, stats, exclude_cycle_id=cycle.id,
-                    usable_out=usable,
+                    usable_out=usable, history_name=f"{cycle_prefix}:{source_config.name}",
                 )
                 source_type = source_config.source_type
                 logger.info(
@@ -472,21 +489,25 @@ class SchedulerService:
         detail["channels"] = [it.get("channel") for it in usable if isinstance(it, dict)]
 
     async def _collect_new(self, db, source_config, collect_spec, days, cutoff, stats,
-                           exclude_cycle_id=None, usable_out: Optional[list] = None):
+                           exclude_cycle_id=None, usable_out: Optional[list] = None,
+                           history_name: Optional[str] = None):
         """Collect, then keep only items worth extracting. Returns ``(result, new_items)``.
 
         ``usable_out``, when given, receives every in-window item the collector did not fail on
-        (new or already seen).
+        (new or already seen). ``history_name`` (the cycle name) turns on the unexpected-empty
+        check; without it (dry runs) nothing is flagged.
         """
         source_type = source_config.source_type
-        result = await self.orchestrator.collect(
-            source_type=source_type,
-            credential_ref=source_config.credential_ref,
-            collect_spec=collect_spec,
-            timeframe_days=days,
-        )
+        result = await self._collect_with_timeout(source_config, collect_spec, days)
         raw_items = result.get("data", []) or []
         stats["collected"] = len(raw_items)
+        if (not raw_items and history_name
+                and await self._empty_is_unexpected(db, source_type, collect_spec, history_name)):
+            stats["empty_unexpected"] = 1
+            logger.warning(
+                "%s: collector returned no items; earlier runs had some (a failing channel is "
+                "skipped silently by the collector)", history_name,
+            )
 
         usable = []
         for it in raw_items:
@@ -505,6 +526,48 @@ class SchedulerService:
         stats["already_seen"] = len(usable) - len(new_items)
         stats["new"] = len(new_items)
         return result, new_items
+
+    async def _collect_with_timeout(self, source_config, collect_spec, days):
+        source_type = source_config.source_type
+        collection = self.orchestrator.collect(
+            source_type=source_type,
+            credential_ref=source_config.credential_ref,
+            collect_spec=collect_spec,
+            timeframe_days=days,
+        )
+        timeout = self.collection_timeout_seconds
+        if not timeout or timeout <= 0:
+            return await collection
+        try:
+            # On timeout the collector is cancelled. A thread it started (Whisper
+            # transcription) cannot be cancelled and keeps running until it finishes.
+            return await asyncio.wait_for(collection, timeout)
+        except asyncio.TimeoutError as exc:
+            raise CollectionError(
+                f"{source_type}: collection took longer than {timeout:g} s",
+                source_type=source_type, kind="Timeout",
+            ) from exc
+
+    async def _empty_is_unexpected(self, db, source_type, collect_spec, history_name) -> bool:
+        """Whether zero collected items more likely mean a silent failure than a quiet source."""
+        if collect_spec.get("skip_video_ids"):
+            return False  # everything recent was skipped on purpose
+        if source_type in ALWAYS_EXPECT_DATA:
+            return any(collect_spec.get(key) for key in _SPEC_TARGETS)
+        rows = (await db.execute(
+            select(Cycle.config_snapshot).where(
+                Cycle.name == history_name,
+                Cycle.status == CycleStatus.COMPLETED,
+            ).order_by(Cycle.started_at.desc()).limit(EMPTY_HISTORY_SCANNED)
+        )).scalars().all()
+        channels = collect_spec.get("channels")
+        collected = [
+            (snapshot.get("stats") or {}).get("collected", 0)
+            for snapshot in rows
+            if isinstance(snapshot, dict)
+            and (snapshot.get("collect_spec") or {}).get("channels") == channels
+        ]
+        return any(n > 0 for n in collected[:EMPTY_HISTORY_RUNS])
 
     async def dry_run(
         self,
@@ -528,6 +591,7 @@ class SchedulerService:
             "collected": 0, "collector_failed": 0, "out_of_window": 0, "already_seen": 0,
             "new": 0, "extraction_failed": 0, "mentions_found": 0, "mentions_stored": 0,
             "pushed": 0, "accepted": 0, "rejected": 0, "push_failed": 0,
+            "empty_unexpected": 0,
         }
 
     # ------------------------------------------------------------------ #

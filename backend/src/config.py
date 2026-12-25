@@ -36,6 +36,8 @@ class FeederSettings:
     track_record_standby_stale_hours: float = 36.0
     llm_daily_budget_usd: float = 1.0
     llm_usd_per_mtok: float = 3.0
+    # Outer limit on one collection in the feeder cycle; 0 = no limit.
+    collection_timeout_seconds: float = 7200.0
 
 
 def _as_bool(value: Optional[str], default: bool = False) -> bool:
@@ -125,4 +127,5 @@ def get_settings() -> FeederSettings:
         track_record_standby_stale_hours=_positive("TRACK_RECORD_STANDBY_STALE_HOURS", 36.0),
         llm_daily_budget_usd=_non_negative("LLM_DAILY_BUDGET_USD", 1.0),
         llm_usd_per_mtok=_positive("LLM_USD_PER_MTOK", 3.0),
+        collection_timeout_seconds=_non_negative("COLLECTION_TIMEOUT_SECONDS", 7200),
     )
