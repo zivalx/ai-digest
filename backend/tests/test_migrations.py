@@ -109,11 +109,11 @@ TR_MENTION_COLUMNS = {
 
 def test_single_head_and_track_record_chain():
     script = ScriptDirectory.from_config(_config())
-    assert script.get_heads() == ["a1c3e5f7b9d2"]
+    assert script.get_heads() == ["b2d4f6a8c0e1"]
     assert script.get_revision("d4f6b8c0e2a4").down_revision == "d41b7a90c2f1"
     chain = [r.revision for r in script.walk_revisions("base", "heads")]
-    assert chain == ["a1c3e5f7b9d2", "f7b9d1e3a5c7", "e5a7c9d1f3b5", "d4f6b8c0e2a4",
-                     "d41b7a90c2f1", "c8e07325e3a6"]
+    assert chain == ["b2d4f6a8c0e1", "a1c3e5f7b9d2", "f7b9d1e3a5c7", "e5a7c9d1f3b5",
+                     "d4f6b8c0e2a4", "d41b7a90c2f1", "c8e07325e3a6"]
 
 
 def test_fresh_database_has_track_record_schema(tmp_path, monkeypatch):
@@ -178,5 +178,55 @@ def test_database_at_f7b9_gains_the_llm_daily_spend_table(tmp_path, monkeypatch)
     try:
         assert {"day", "usd", "input_tokens", "items"} <= {
             c["name"] for c in insp.get_columns("llm_daily_spend")}
+    finally:
+        engine.dispose()
+
+
+# --- source status (the collectors library's breaker state) ----------------------------
+SOURCE_STATUS_COLUMNS = {
+    "source", "state", "last_success_at", "last_failure_class", "last_failure_at",
+    "last_error", "consecutive_failures", "cooldown_until", "updated_at",
+}
+
+
+def test_fresh_database_has_source_status_table(tmp_path, monkeypatch):
+    db_file = tmp_path / "fresh_status.db"
+    _upgrade(monkeypatch, db_file)
+
+    engine, insp = _inspect(db_file)
+    try:
+        assert SOURCE_STATUS_COLUMNS == {c["name"] for c in insp.get_columns("source_status")}
+        assert insp.get_pk_constraint("source_status")["constrained_columns"] == ["source"]
+    finally:
+        engine.dispose()
+
+
+def test_database_at_a1c3_gains_the_source_status_table(tmp_path, monkeypatch):
+    from src.models import Base
+
+    db_file = tmp_path / "pre_status.db"
+    engine = sa.create_engine(f"sqlite:///{db_file}")
+    Base.metadata.create_all(engine)
+    with engine.begin() as conn:
+        conn.execute(sa.text("drop table if exists source_status"))
+        conn.execute(sa.text("create table alembic_version (version_num varchar(32) primary key)"))
+        conn.execute(sa.text("insert into alembic_version values ('a1c3e5f7b9d2')"))
+    engine.dispose()
+
+    _upgrade(monkeypatch, db_file)
+
+    engine, insp = _inspect(db_file)
+    try:
+        columns = {c["name"]: c for c in insp.get_columns("source_status")}
+        assert SOURCE_STATUS_COLUMNS == set(columns)
+        assert not columns["state"]["nullable"]
+        assert not columns["consecutive_failures"]["nullable"]
+    finally:
+        engine.dispose()
+
+    command.downgrade(_config(), "a1c3e5f7b9d2")
+    engine, insp = _inspect(db_file)
+    try:
+        assert "source_status" not in insp.get_table_names()
     finally:
         engine.dispose()

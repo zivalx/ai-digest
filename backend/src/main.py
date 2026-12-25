@@ -55,6 +55,13 @@ async def startup_event():
     await init_db()
     logger.info("Database initialization complete")
 
+    # Circuit-breaker state survives restarts. Never a reason not to start.
+    try:
+        from src.services.source_status_store import install_status_store
+        install_status_store()
+    except Exception as exc:
+        logger.warning("Source status is kept in memory only: %s", exc)
+
     # Channel-intelligence feeder scheduler (guarded so tests/local runs don't auto-start it).
     from src.config import get_settings
     settings = get_settings()

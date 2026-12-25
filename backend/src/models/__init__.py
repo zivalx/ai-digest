@@ -9,6 +9,7 @@ from .source_config import SourceConfig
 from .extracted_mention import ExtractedMention
 from .track_record_processed import TrackRecordProcessed
 from .llm_spend import LlmDailySpend
+from .source_status import SourceStatusRow
 
 __all__ = [
     "Base",
@@ -19,4 +20,5 @@ __all__ = [
     "ExtractedMention",
     "TrackRecordProcessed",
     "LlmDailySpend",
+    "SourceStatusRow",
 ]
