@@ -152,8 +152,10 @@ async def run_daily(
 def build_services():
     """The real feeder (collectors, LLM chain from LLM_PROVIDERS, database) and trender client."""
     from .services.scheduler_service import SchedulerService
+    from .services.source_status_store import install_status_store
     from .services.trender_client import TrenderClient
 
+    install_status_store()
     trender = TrenderClient()
     return SchedulerService(trender_client=trender, interval_seconds=86400), trender
 

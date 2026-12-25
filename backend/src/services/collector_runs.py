@@ -10,7 +10,8 @@ One run covers one channel of one track-record source config:
    start of its OWN last ``ok`` run of that channel from the local database
    (``window_source="local"``: a completed ``collector-mac`` / ``collector-manual`` cycle of
    that channel with no failed or deferred item; a partial run does not move the window, so
-   its failed items are retried for up to 7 days). The start is floored to midnight UTC
+   its failed items are retried for up to 7 days; an
+   unexpectedly empty run does not move it either). The start is floored to midnight UTC
    (YouTube dates have day precision) and handed to the collector as ``days_back``; items
    published before it are dropped.
 2. The feeder cycle (``SchedulerService.run_cycle_with_stats``) collects, drops items in the
@@ -20,7 +21,8 @@ One run covers one channel of one track-record source config:
    the feeder's own.
 3. ``POST /collector-runs`` with the ids of every in-window item that is now processed
    (extracted here, known locally or by trender, or without text): status ``ok``,
-   ``partial`` (some items failed collection or extraction, or the budget ran out) or
+   ``partial`` (some items failed collection or extraction, the budget ran out, or a channel
+   that usually has items came back empty) or
    ``failed`` (the collection or the cycle failed; still posted so trender records the
    attempt). A run trender refuses (e.g. 422 unmapped channel) is logged, never raised.
 
@@ -51,13 +53,14 @@ WINDOW_OVERLAP = timedelta(hours=48)
 MAX_LOOKBACK = timedelta(days=7)
 ERROR_MAX_CHARS = 500
 BUDGET_REACHED = "budget reached"
+EMPTY_UNEXPECTED = "no items collected (earlier runs of this channel had some)"
 # Collectors whose runs are this machine's own (the daily runner's), for the local window.
 LOCAL_COLLECTORS = ("mac", "manual")
 WINDOW_SOURCES = ("freshness", "local")
 # Newest local cycles looked at for the last ok run (a week of daily runs of many channels).
 LOCAL_RUNS_SCANNED = 1000
-# Per-item failure counters: any of them non-zero makes a run partial.
-_PARTIAL_STATS = ("collector_failed", "extraction_failed", "deferred")
+# Failure counters: any of them non-zero makes a run partial.
+_PARTIAL_STATS = ("collector_failed", "extraction_failed", "deferred", "empty_unexpected")
 
 
 def window_since(last_ok_at: Optional[datetime], now: datetime) -> datetime:
@@ -321,6 +324,8 @@ class CollectorRunService:
             run.status, run.error = "partial", BUDGET_REACHED
         elif problems or detail.get("deferred_ids"):
             run.status, run.error = "partial", "; ".join(problems) or None
+        elif stats.get("empty_unexpected"):
+            run.status, run.error = "partial", EMPTY_UNEXPECTED
 
     async def _post(self, run: ChannelRun) -> None:
         try:

@@ -1,11 +1,14 @@
 """
 Deep health for the zivalx-ops watchdog (``GET /health/deep``).
 
-    {"status": "ok" | "degraded" | "down", "checks": {name: {"ok": bool, "detail": str}}}
+    {"status": "ok" | "degraded" | "down", "checks": {name: {"ok": bool, "detail": str}},
+     "sources": [{source, state, critical, last_success_at, last_failure_class,
+                  last_failure_at, consecutive_failures, cooldown_until}]}
 
 The watchdog polls this over loopback every few minutes. ``down`` pages after one run and
 ``degraded`` after about 30 minutes, so only the database is ``down``; the feeder checks
-are ``degraded`` and tolerate a missed 6-hourly tick.
+are ``degraded`` and tolerate a missed 6-hourly tick. A collector source is ``degraded`` only
+when HEALTH_CRITICAL_SOURCES names it and it is cooling down.
 
 Checks:
   database    SELECT 1 works.
@@ -18,11 +21,19 @@ Checks:
   standby     the track-record standby's state (``standby: disabled | idle | covering
               <channels> | budget reached``) and today's estimated LLM spend. Always ok: covering
               stale channels is the standby doing its job, and staleness pages from trender.
+  sources     no critical collector source is cooling down (the collectors library's circuit
+              breakers). One failure (``down``) is listed but does not degrade, and neither do
+              non-critical sources. A critical name without a status is listed as ``no status``.
+              ``sources`` carries each state. Only breaker-guarded sources appear: gnews and
+              twitter in collectors 0.2.0. Telegram, YouTube, PyTrends and Reddit get a breaker
+              in a later library release.
 Details never include error text or other data: the route is reachable without credentials.
 """
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
+import connectors
+from connectors.common.status import SourceState, SourceStatus
 from sqlalchemy import func, select, text
 
 from .config import FeederSettings, get_settings
@@ -52,6 +63,7 @@ async def deep_health(
     settings: Optional[FeederSettings] = None,
     now: Optional[datetime] = None,
     started_at: Optional[datetime] = None,
+    sources_loader: Optional[Callable[[], Awaitable[List[SourceStatus]]]] = None,
 ) -> Dict[str, Any]:
     if session_factory is None:
         from .database import AsyncSessionLocal
@@ -73,14 +85,59 @@ async def deep_health(
         checks["database"] = _check(False, "unreachable")
         for name in ("feeder", "extraction", "push", "standby"):
             checks.setdefault(name, _check(True, "skipped, database down"))
-        return {"status": "down", "checks": checks}
+        checks.setdefault("sources", _check(True, "skipped, database down"))
+        return {"status": "down", "checks": checks, "sources": []}
 
+    checks["sources"], sources = await _sources_check(
+        settings, sources_loader or connectors.source_statuses)
     status = "ok" if all(c["ok"] for c in checks.values()) else "degraded"
-    return {"status": status, "checks": checks}
+    return {"status": status, "checks": checks, "sources": sources}
 
 
 def status_code_for(result: Dict[str, Any]) -> int:
     return 503 if result["status"] == "down" else 200
+
+
+def _iso(value: Optional[datetime]) -> Optional[str]:
+    return None if value is None else value.isoformat()
+
+
+async def _sources_check(settings: FeederSettings, loader) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    try:
+        statuses = sorted(await loader(), key=lambda s: s.source)
+    except Exception:  # noqa: BLE001 - report, never raise from a health route
+        return _check(True, "source status unavailable"), []
+    critical = {name.strip().lower() for name in settings.health_critical_sources.split(",")}
+    critical.discard("")
+    missing = [f"{name}: no status"
+               for name in sorted(critical - {s.source.lower() for s in statuses})]
+    if not statuses:
+        return _check(True, "; ".join(missing) or "no breaker-guarded source used yet"), []
+
+    ok, problems, sources = True, [], []
+    for status in statuses:
+        is_critical = status.source.lower() in critical
+        # Named fields only: last_error must not reach the unauthenticated caller.
+        sources.append({
+            "source": status.source,
+            "state": status.state.value,
+            "critical": is_critical,
+            "last_success_at": _iso(status.last_success_at),
+            "last_failure_class": status.last_failure_class,
+            "last_failure_at": _iso(status.last_failure_at),
+            "consecutive_failures": status.consecutive_failures,
+            "cooldown_until": _iso(status.cooldown_until),
+        })
+        if status.state == SourceState.OK:
+            continue
+        problem = f"{status.source}: {status.state.value}"
+        if status.state == SourceState.COOLING_DOWN and status.cooldown_until is not None:
+            problem += f" until {status.cooldown_until.astimezone(timezone.utc):%H:%M}Z"
+        problems.append(problem)
+        # A single failure (down) is only listed; an open breaker degrades.
+        ok = ok and not (is_critical and status.state == SourceState.COOLING_DOWN)
+    detail = "; ".join(problems + missing) or f"{len(statuses)} source(s), all ok"
+    return _check(ok, detail), sources
 
 
 def _limit(settings: FeederSettings) -> timedelta:

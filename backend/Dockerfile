@@ -2,7 +2,7 @@
 #
 # BUILD CONTEXT IS THE REPO ROOT (the UI lives in ../frontend):
 #   docker build -f backend/Dockerfile .          (deploy.sh / docker-compose.prod.yml do this)
-# backend/collectors_src/ must exist first: deploy.sh copies ../collectors/collectors there.
+# The collectors library ("connectors" package) is pip-installed from the tag pinned in requirements.txt.
 
 ARG PYTHON_IMAGE=python:3.12-slim-bookworm
 ARG NODE_IMAGE=node:20-alpine
@@ -52,17 +52,7 @@ RUN --mount=type=secret,id=corp_ca,required=false \
     fi; \
     pip install --no-cache-dir -r requirements.txt
 
-# collectors library ("connectors" package), copied in by deploy.sh from ../collectors/collectors
-COPY backend/collectors_src/ /tmp/collectors_src/
-RUN --mount=type=secret,id=corp_ca,required=false \
-    if [ -s /run/secrets/corp_ca ]; then \
-      trap 'rm -f /tmp/ca-bundle.pem' EXIT; \
-      cat /etc/ssl/certs/ca-certificates.crt /run/secrets/corp_ca > /tmp/ca-bundle.pem \
-        && export PIP_CERT=/tmp/ca-bundle.pem SSL_CERT_FILE=/tmp/ca-bundle.pem || exit 1; \
-    fi; \
-    pip install --no-cache-dir "/tmp/collectors_src[all]" && rm -rf /tmp/collectors_src
-
-# App source (only what runs: no tests, no collectors_src, no legacy digest_runner) and the built UI
+# App source (only what runs: no tests, no legacy digest_runner) and the built UI
 COPY --chown=digest:digest backend/src ./src
 COPY --chown=digest:digest backend/alembic ./alembic
 COPY --chown=digest:digest backend/alembic.ini backend/init_db.py ./

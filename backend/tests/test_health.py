@@ -3,12 +3,16 @@
 
     {"status": "ok" | "degraded" | "down", "checks": {name: {"ok": bool, "detail": str}}}
 """
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 
+import connectors
 import pytest
+from connectors.common.guard import reset_registry
+from connectors.common.status import InMemoryStatusStore, SourceState, SourceStatus
 
-from src.config import FeederSettings
+from src.config import FeederSettings, get_settings
 from src.health import deep_health, status_code_for
 from src.models import Cycle, ExtractedMention, SourceConfig
 from src.models.cycle import CycleStatus
@@ -18,11 +22,12 @@ INTERVAL = 6 * 3600
 LIMIT = 2 * INTERVAL + 1800  # a missed tick is fine, two are not
 
 
-def _settings(enabled=True, interval=INTERVAL):
+def _settings(enabled=True, interval=INTERVAL, critical=""):
     return FeederSettings(
         trender_base_url="http://trender-app:8000", trender_ingest_token=None,
         anthropic_model="m", xai_model="x", deepseek_model="d", llm_providers="anthropic",
         feeder_interval_seconds=interval, feeder_enabled=enabled,
+        health_critical_sources=critical,
     )
 
 
@@ -52,10 +57,17 @@ async def _mention(session_factory, age, response=None, pushed=False):
         await db.commit()
 
 
+def _loader(*statuses):
+    async def load():
+        return list(statuses)
+    return load
+
+
 async def _health(session_factory, **kw):
     return await deep_health(
         session_factory=session_factory, settings=kw.pop("settings", _settings()),
-        now=NOW, started_at=kw.pop("started_at", NOW - timedelta(days=3)))
+        now=NOW, started_at=kw.pop("started_at", NOW - timedelta(days=3)),
+        sources_loader=kw.pop("sources_loader", _loader()))
 
 
 def _failing(result):
@@ -68,7 +80,7 @@ async def test_shape_is_what_the_watchdog_reads(session_factory):
     await _cycle(session_factory, timedelta(hours=1))
     result = await _health(session_factory)
     assert result["status"] == "ok"
-    assert set(result["checks"]) == {"database", "feeder", "extraction", "push", "standby"}
+    assert set(result["checks"]) == {"database", "feeder", "extraction", "push", "standby", "sources"}
     for check in result["checks"].values():
         assert isinstance(check["ok"], bool) and isinstance(check["detail"], str)
     assert status_code_for(result) == 200
@@ -177,7 +189,7 @@ async def test_push_check_ignores_recent_pushed_refused_and_given_up_rows(sessio
 
 
 @pytest.mark.asyncio
-async def test_database_down_is_down_with_503():
+async def test_database_down_still_reports_sources_skipped():
     class Broken:
         def __call__(self):
             return self
@@ -188,11 +200,17 @@ async def test_database_down_is_down_with_503():
         async def __aexit__(self, *a):
             return False
 
-    result = await deep_health(session_factory=Broken(), settings=_settings(), now=NOW, started_at=NOW)
+    async def never():
+        raise AssertionError("sources must not be loaded while the database is down")
+
+    result = await deep_health(session_factory=Broken(), settings=_settings(), now=NOW, started_at=NOW,
+                               sources_loader=never)
     assert result["status"] == "down"
     assert _failing(result) == ["database"]
     assert status_code_for(result) == 503
     assert "db gone" not in str(result)  # no error text leaks to the unauthenticated caller
+    assert result["checks"]["sources"] == {"ok": True, "detail": "skipped, database down"}
+    assert result["sources"] == []
 
 
 # --- standby (collector contract, Step 2): shown, never degrading -----------------------------
@@ -230,3 +248,134 @@ async def test_standby_state_idle_covering_and_budget_reached_never_degrade(sess
     assert result["checks"]["standby"]["ok"] is True
     assert result["checks"]["standby"]["detail"].startswith("standby: budget reached")
     assert "$1.00 of $1.00" in result["checks"]["standby"]["detail"]
+
+
+# --- collector sources (breaker state): shown, degrading only when marked critical -------------
+
+def _status(source, state=SourceState.OK, **kw):
+    return SourceStatus(source=source, state=state, **kw)
+
+
+@pytest.mark.asyncio
+async def test_sources_ok_when_all_ok(session_factory):
+    result = await _health(session_factory, sources_loader=_loader(_status("gnews"), _status("telegram")))
+    assert result["checks"]["sources"] == {"ok": True, "detail": "2 source(s), all ok"}
+    assert result["status"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_non_critical_cooling_down_source_is_reported_but_ok(session_factory):
+    until = NOW + timedelta(hours=1, minutes=5)
+    gnews = _status("gnews", SourceState.COOLING_DOWN, last_success_at=NOW - timedelta(hours=2),
+                    last_failure_class="rate_limited", last_failure_at=NOW,
+                    consecutive_failures=3, cooldown_until=until)
+    result = await _health(session_factory, sources_loader=_loader(gnews))
+    assert result["checks"]["sources"] == {"ok": True, "detail": "gnews: cooling_down until 13:05Z"}
+    assert result["status"] == "ok"
+    assert result["sources"] == [{
+        "source": "gnews", "state": "cooling_down", "critical": False,
+        "last_success_at": "2026-11-25T10:00:00+00:00",
+        "last_failure_class": "rate_limited",
+        "last_failure_at": "2026-11-25T12:00:00+00:00",
+        "consecutive_failures": 3,
+        "cooldown_until": "2026-11-25T13:05:00+00:00",
+    }]
+
+
+@pytest.mark.asyncio
+async def test_non_ok_sources_are_listed_by_name(session_factory):
+    result = await _health(session_factory, sources_loader=_loader(
+        _status("youtube", SourceState.DOWN, consecutive_failures=1),
+        _status("reddit"),
+        _status("gnews", SourceState.COOLING_DOWN),  # no known end
+    ))
+    assert result["checks"]["sources"]["detail"] == "gnews: cooling_down; youtube: down"
+    assert [s["source"] for s in result["sources"]] == ["gnews", "reddit", "youtube"]
+
+
+@pytest.mark.asyncio
+async def test_critical_source_cooling_down_degrades(session_factory):
+    result = await _health(
+        session_factory, settings=_settings(critical=" Gnews , twitter"),
+        sources_loader=_loader(_status("gnews", SourceState.COOLING_DOWN, consecutive_failures=3),
+                               _status("twitter")))
+    assert result["checks"]["sources"] == {"ok": False, "detail": "gnews: cooling_down"}
+    assert result["sources"][0]["critical"] is True
+    assert result["status"] == "degraded"
+    assert status_code_for(result) == 200
+
+
+@pytest.mark.asyncio
+async def test_critical_source_with_one_failure_is_listed_but_does_not_degrade(session_factory):
+    result = await _health(
+        session_factory, settings=_settings(critical="gnews"),
+        sources_loader=_loader(_status("gnews", SourceState.DOWN, consecutive_failures=1)))
+    assert result["checks"]["sources"] == {"ok": True, "detail": "gnews: down"}
+    assert result["sources"][0]["critical"] is True
+    assert result["status"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_critical_name_without_a_status_is_listed_but_does_not_degrade(session_factory):
+    result = await _health(
+        session_factory, settings=_settings(critical="Twitter, telegram,,gnews"),
+        sources_loader=_loader(_status("gnews")))
+    assert result["checks"]["sources"] == {
+        "ok": True, "detail": "telegram: no status; twitter: no status"}
+    assert [s["source"] for s in result["sources"]] == ["gnews"]
+    assert result["status"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_critical_name_is_listed_when_no_source_has_a_status(session_factory):
+    result = await _health(session_factory, settings=_settings(critical="gnews"))
+    assert result["checks"]["sources"] == {"ok": True, "detail": "gnews: no status"}
+    assert result["status"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_sources_never_include_error_text(session_factory):
+    result = await _health(session_factory, sources_loader=_loader(
+        _status("gnews", SourceState.DOWN, last_error="secret-ish", consecutive_failures=1)))
+    assert result["sources"]
+    assert "secret-ish" not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+async def test_no_sources_yet(session_factory):
+    result = await _health(session_factory)
+    assert result["checks"]["sources"] == {"ok": True, "detail": "no breaker-guarded source used yet"}
+    assert result["sources"] == []
+
+
+@pytest.mark.asyncio
+async def test_sources_check_survives_a_failing_loader(session_factory):
+    async def broken():
+        raise RuntimeError("store gone")
+
+    result = await _health(session_factory, sources_loader=broken)
+    assert result["checks"]["sources"] == {"ok": True, "detail": "source status unavailable"}
+    assert result["sources"] == []
+    assert result["status"] == "ok"
+    assert "store gone" not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+async def test_sources_come_from_the_collectors_registry_by_default(session_factory):
+    reset_registry()
+    store = InMemoryStatusStore()
+    await store.save(_status("gnews", consecutive_failures=1))
+    connectors.configure(store=store)
+    try:
+        result = await deep_health(session_factory=session_factory, settings=_settings(), now=NOW,
+                                   started_at=NOW)
+    finally:
+        reset_registry()
+    assert result["checks"]["sources"]["detail"] == "gnews: down"
+
+
+def test_critical_sources_come_from_the_environment(monkeypatch):
+    monkeypatch.delenv("HEALTH_CRITICAL_SOURCES", raising=False)
+    assert get_settings().health_critical_sources == ""
+    monkeypatch.setenv("HEALTH_CRITICAL_SOURCES", "gnews,twitter")
+    assert get_settings().health_critical_sources == "gnews,twitter"

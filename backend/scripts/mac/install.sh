@@ -3,12 +3,15 @@
 #
 #   backend/scripts/mac/install.sh \
 #     --python /path/to/ai-digest/.venv/bin/python \
-#     --collectors-src /path/to/collectors/collectors/src \
 #     --database-url postgresql+asyncpg://user@localhost:5432/ai_digest \
 #     --trender-base-url https://trender.example \
 #     --token-file ~/.config/ai-digest/trender-ingest-token \
 #     --telegram-session /path/to/telegram \
 #     --hour 6 --minute 0 [--sources "*"] [--log-dir ~/Library/Logs/ai-digest] [--print]
+#     [--collectors-src /path/to/collectors/collectors/src]
+#
+# --collectors-src is a local override (sets PYTHONPATH to a collectors checkout). Without it the
+# runner uses the connectors version pinned in requirements.txt, installed in the --python venv.
 #
 # --print renders the plist to stdout and changes nothing (no file written, no launchctl).
 # Without it the plist goes to ~/Library/LaunchAgents/<label>.plist (mode 600) and is loaded
@@ -58,7 +61,6 @@ done
 
 [ -n "$PYTHON" ] || die "--python is required (the ai-digest virtualenv's python)"
 [ -x "$PYTHON" ] || die "--python $PYTHON is not executable"
-[ -n "$COLLECTORS_SRC" ] || die "--collectors-src is required (the collectors library's src dir)"
 [ -n "$DATABASE_URL_ARG" ] || die "--database-url is required"
 [ -n "$TRENDER_BASE_URL_ARG" ] || die "--trender-base-url is required"
 [ -n "$TOKEN_FILE" ] || die "--token-file is required (a file whose first line is TRENDER_INGEST_TOKEN)"

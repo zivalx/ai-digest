@@ -36,6 +36,7 @@
     <dict>
         <key>PATH</key>
         <string>${PATH_VALUE}</string>
+        <!-- Empty unless install.sh got the collectors-src override: then the venv's connectors. -->
         <key>PYTHONPATH</key>
         <string>${PYTHONPATH_VALUE}</string>
         <key>DATABASE_URL</key>

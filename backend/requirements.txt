@@ -11,10 +11,15 @@ aiosqlite>=0.19.0  # For SQLite async support (dev/testing)
 # Data validation
 pydantic>=2.4.0
 
-# Connectors library (external data collection): NOT installed from here. A package called
-# "connectors" on PyPI is a different project. It comes from the sibling `collectors` repo:
-# the Docker build installs ../collectors/collectors (deploy.sh copies it into the build
-# context), and local development uses `pip install -e "../collectors/collectors[all]"`.
+# Connectors library (external data collection), github.com/zivalx/collectors, pinned by release tag.
+# A direct URL because the package called "connectors" on PyPI is a different project; the tag
+# tarball needs no git in the image. To bump: change the tag below (and the pin in
+# tests/test_deploy_files.py).
+# Local development against a sibling checkout, from backend/ after `pip install -r requirements.txt`:
+#   pip install -e "../../collectors/collectors[reddit,telegram,youtube,twitter,gnews,pytrends]"
+# To try an unreleased collectors commit in Docker, point the URL (on a branch) at
+# https://github.com/zivalx/collectors/archive/<sha>.tar.gz
+connectors[reddit,telegram,youtube,twitter,gnews,pytrends] @ https://github.com/zivalx/collectors/archive/refs/tags/v0.2.0.tar.gz
 
 # LLM dependencies
 langchain>=0.1.0

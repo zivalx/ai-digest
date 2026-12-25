@@ -14,17 +14,18 @@ MAC = Path(__file__).resolve().parents[1] / "scripts" / "mac"
 INSTALL, UNINSTALL = MAC / "install.sh", MAC / "uninstall.sh"
 
 
-def _render(tmp_path, *extra, **env_extra):
+def _render(tmp_path, *extra, collectors_src="/opt/collectors/src", **env_extra):
     token = tmp_path / "token"
     token.write_text("very-secret-token\n")
     token.chmod(0o600)
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     args = ["bash", str(INSTALL), "--print", "--python", sys.executable,
-            "--collectors-src", "/opt/collectors/src",
             "--database-url", "postgresql+asyncpg://me@localhost:5432/ai_digest_tr?ssl=disable&x=1",
             "--trender-base-url", "https://trender.example", "--token-file", str(token),
             "--telegram-session", "/Users/me/tg/telegram", "--log-dir", "/Users/me/logs", *extra]
+    if collectors_src is not None:
+        args += ["--collectors-src", collectors_src]
     env = {"HOME": str(home), "PATH": os.environ.get("PATH", "")}
     return subprocess.run(args, capture_output=True, text=True, env=env, timeout=30), home
 
@@ -63,6 +64,14 @@ def test_defaults_are_six_am_and_every_track_record_source(tmp_path):
     assert plist["EnvironmentVariables"]["DAILY_RUNNER_SOURCES"] == "*"
 
 
+def test_collectors_src_is_optional(tmp_path):
+    # Without it the runner imports the connectors pinned in requirements.txt (the venv's).
+    result, _ = _render(tmp_path, collectors_src=None)
+    assert result.returncode == 0, result.stderr
+    plist = plistlib.loads(result.stdout.encode())
+    assert plist["EnvironmentVariables"]["PYTHONPATH"] == ""
+
+
 @pytest.mark.parametrize("bad", [["--hour", "24"], ["--minute", "61"], ["--hour", "x"], ["--bogus"]])
 def test_bad_arguments_are_refused(tmp_path, bad):
     result, _ = _render(tmp_path, *bad)
@@ -73,7 +82,7 @@ def test_required_values_are_required(tmp_path):
     env = {"HOME": str(tmp_path), "PATH": os.environ.get("PATH", "")}
     result = subprocess.run(["bash", str(INSTALL), "--print", "--python", sys.executable],
                             capture_output=True, text=True, env=env, timeout=30)
-    assert result.returncode != 0 and "--collectors-src is required" in result.stderr
+    assert result.returncode != 0 and "--database-url is required" in result.stderr
 
 
 def test_scripts_are_valid_bash_and_executable():

@@ -324,8 +324,8 @@ backups and the watchdog belong to the `zivalx-ops` repo (`runbooks/first-deploy
 - `.env.example`: every setting, with comments. On the server it becomes `/opt/ai-digest/.env`
   (0600). `TRENDER_INGEST_TOKEN` must equal trender's.
 - `deploy.sh` (run on the server from `/opt/ai-digest`): pull, pre-deploy dump, build, wait for
-  `/health/deep`. The build needs the collectors library checked out at `/opt/collectors`
-  (it copies the source into `backend/collectors_src` and removes it afterwards).
+  `/health/deep`. The build installs the collectors library from the tag pinned in
+  `backend/requirements.txt`; no collectors checkout is needed on the server.
 - `GET /health/deep`: `{"status": "ok|degraded|down", "checks": {...}}` for the watchdog. It
   checks the database and the age of the last finished feeder cycle (limit 2 x interval + 30 min),
   and shows the track-record standby state (informational, never degraded).
@@ -361,6 +361,15 @@ is done and nothing is pushed twice. The YouTube collector takes the newest N vi
 and does not itself stop at a date, so the real reach is N videos per channel (default 40), then
 filtered to the window. LLM calls cost money: dry-run first. See the docstring in
 `backend/src/backfill.py`.
+
+The feeder on the server and the Mac daily runner (below) give up on one source's collection after
+`COLLECTION_TIMEOUT_SECONDS` (default 7200 = 2 h, 0 = off; set it in `.env` on the server,
+`backend/.env` on the Mac). The manual backfill CLI above runs without this limit.
+
+**Rollout:** an existing database, the Mac runner's included, needs `alembic upgrade head` (from
+`backend/`, with its `DATABASE_URL`) to get the `source_status` table. Without it the collectors
+breaker state stays in memory only and warnings are logged. The server container does this on
+every start.
 
 ### Track record: daily Mac runner and server standby
 
@@ -402,7 +411,6 @@ Schedule it with launchd (nothing is installed until you run this; `--print` sho
 ```
 backend/scripts/mac/install.sh --print \
   --python ~/repos_/ai-digest/.venv/bin/python \
-  --collectors-src ~/repos_/collectors/collectors/src \
   --database-url postgresql+asyncpg://USER@localhost:5432/ai_digest_tr \
   --trender-base-url https://TRENDER_HOST \
   --token-file ~/path/to/trender-ingest-token \
@@ -412,6 +420,10 @@ backend/scripts/mac/install.sh ...same flags without --print...   # writes and l
 launchctl kickstart gui/$(id -u)/com.zivalx.ai-digest.daily-runner  # one run now
 backend/scripts/mac/uninstall.sh
 ```
+
+The runner uses the collectors library installed in that venv (`pip install -r
+requirements.txt`). To run it against a local checkout instead, add
+`--collectors-src ~/repos_/collectors/collectors/src`.
 
 The plist passes the environment explicitly (`PYTHONPATH`, `DATABASE_URL`, `TRENDER_BASE_URL`,
 `TRENDER_INGEST_TOKEN_FILE`, `TELEGRAM_SESSION_PATH`, `LLM_PROVIDERS=claude_code`, `LOG_DIR`,

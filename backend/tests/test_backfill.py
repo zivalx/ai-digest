@@ -46,6 +46,28 @@ def _scheduler(session_factory, data, trender=None, extraction=None):
     )
 
 
+# ---------------------------------------------------------------- the CLI's own scheduler
+
+@pytest.mark.asyncio
+async def test_cli_backfill_runs_without_the_collection_timeout(session_factory, monkeypatch):
+    from src.services import scheduler_service
+
+    built = []
+
+    class Recording(SchedulerService):
+        def __init__(self, **kw):
+            super().__init__(session_factory=session_factory,
+                             orchestrator=FakeOrchestrator([]), **kw)
+            built.append(self)
+
+    monkeypatch.delenv("COLLECTION_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.setattr(scheduler_service, "SchedulerService", Recording)
+    await _add_config(session_factory)
+    await backfill.run_backfill(days=30, dry_run=True, now=NOW)
+
+    assert [s.collection_timeout_seconds for s in built] == [0]
+
+
 # ---------------------------------------------------------------- arguments
 
 def test_days_above_the_cap_are_rejected(capsys):
