@@ -362,6 +362,15 @@ and does not itself stop at a date, so the real reach is N videos per channel (d
 filtered to the window. LLM calls cost money: dry-run first. See the docstring in
 `backend/src/backfill.py`.
 
+The feeder on the server and the Mac daily runner (below) give up on one source's collection after
+`COLLECTION_TIMEOUT_SECONDS` (default 7200 = 2 h, 0 = off; set it in `.env` on the server,
+`backend/.env` on the Mac). The manual backfill CLI above runs without this limit.
+
+**Rollout:** an existing database, the Mac runner's included, needs `alembic upgrade head` (from
+`backend/`, with its `DATABASE_URL`) to get the `source_status` table. Without it the collectors
+breaker state stays in memory only and warnings are logged. The server container does this on
+every start.
+
 ### Track record: daily Mac runner and server standby
 
 Shared contract with trender (`/api/track-record`: `POST /collector-runs`,
