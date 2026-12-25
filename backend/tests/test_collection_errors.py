@@ -192,8 +192,11 @@ async def test_gnews_cooling_down_text_is_source_cooling_down(monkeypatch):
         (lambda: dict(last_failure_class="RateLimited",
                       last_failure_at=datetime(2020, 1, 1, tzinfo=timezone.utc)), "Unexpected"),
         (lambda: dict(last_failure_class="KeyError", last_failure_at=_soon()), "Unexpected"),
+        # the call that opened the breaker reports its own class
+        (lambda: dict(state=SourceState.COOLING_DOWN, cooldown_until=UNTIL,
+                      last_failure_class="RateLimited", last_failure_at=_soon()), "RateLimited"),
     ],
-    ids=["cooling_down", "fresh_failure", "stale_failure", "foreign_class"],
+    ids=["cooling_down", "fresh_failure", "stale_failure", "foreign_class", "opened_the_breaker"],
 )
 async def test_gnews_failed_result_is_classified_from_the_breaker_status(
     monkeypatch, status_fields, expected

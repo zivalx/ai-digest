@@ -224,14 +224,15 @@ class CollectionOrchestrator:
         for status in await _load_statuses():
             if status.source != source:
                 continue
-            if status.state == connectors.SourceState.COOLING_DOWN:
-                return "SourceCoolingDown"
+            # This call's own failure first: it may be the one that opened the breaker.
             if (
                 status.last_failure_at is not None
                 and status.last_failure_at >= started
                 and status.last_failure_class in SOURCE_ERROR_KINDS
             ):
                 return status.last_failure_class
+            if status.state == connectors.SourceState.COOLING_DOWN:
+                return "SourceCoolingDown"
         return "Unexpected"
 
     async def _collect_reddit(
