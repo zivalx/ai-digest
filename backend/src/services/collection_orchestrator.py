@@ -6,12 +6,24 @@ This service DOES NOT collect data itself - it delegates to the connectors libra
 
 Architecture:
     UI Config → CollectionOrchestrator → Connectors Library → Raw Data
+
+Error vocabulary: apart from UnsupportedSourceError, `collect` raises only
+CollectionError. Its `kind` is one of SOURCE_ERROR_KINDS (the shared class names
+in `connectors`), "MissingCredentials", "Timeout" or "Unexpected". GNews and
+PyTrends report failures as a result instead of raising, so their kind is read
+from the library's source status.
+
+In connectors 0.2.0 the Telegram, Reddit and YouTube collectors swallow
+per-channel errors: such a failure looks like an empty result here, and empties
+are handled by the scheduler.
 """
 import os
 import logging
-from typing import List, Dict, Any
-from datetime import datetime
+from typing import List, Dict, Any, Optional
+from datetime import datetime, timezone
 import asyncio
+
+import connectors
 
 from ..config import secret_env
 
@@ -23,9 +35,51 @@ class UnsupportedSourceError(Exception):
     pass
 
 
+# Shared error classes of the connectors library, by name. None subclasses another.
+SOURCE_ERROR_KINDS: tuple[str, ...] = (
+    "RateLimited", "Blocked", "SourceDown", "AuthFailed",
+    "SourceCoolingDown", "Incomplete", "NotFound", "BadData",
+)
+
+
 class CollectionError(Exception):
-    """Raised when collection fails."""
-    pass
+    """Raised when collection fails. `str(e)` is "<kind>: <message>"."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        source_type: Optional[str] = None,
+        kind: str = "Unexpected",
+        retry_after: Optional[float] = None,
+        until: Optional[datetime] = None,
+    ):
+        super().__init__(message)
+        self.message = message
+        self.source_type = source_type
+        self.kind = kind
+        self.retry_after = retry_after
+        self.until = until
+
+    def __str__(self) -> str:
+        return f"{self.kind}: {self.message}"
+
+
+def classify_exception(exc: BaseException) -> str:
+    """The CollectionError kind that stands for `exc`."""
+    if isinstance(exc, CollectionError):
+        return exc.kind
+    for kind in SOURCE_ERROR_KINDS:
+        if isinstance(exc, getattr(connectors, kind)):
+            return kind
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return "Timeout"
+    return "Unexpected"
+
+
+async def _load_statuses():
+    """The library's per-source health snapshots."""
+    return await connectors.source_statuses()
 
 
 class CollectionOrchestrator:
@@ -141,9 +195,44 @@ class CollectionOrchestrator:
                 }
             }
 
+        except UnsupportedSourceError:
+            raise
         except Exception as e:
-            self.logger.error(f"Collection from {source_type} failed: {e}", exc_info=True)
-            raise CollectionError(f"Failed to collect from {source_type}: {str(e)}") from e
+            kind = classify_exception(e)
+            if kind == "SourceCoolingDown":
+                # Expected while the source's breaker is open; no traceback.
+                self.logger.warning(f"Collection from {source_type} failed: {e}")
+            else:
+                self.logger.error(f"Collection from {source_type} failed: {e}", exc_info=True)
+            if isinstance(e, CollectionError):
+                e.source_type = e.source_type or source_type
+                raise
+            raise CollectionError(
+                f"{source_type}: {e}",
+                source_type=source_type,
+                kind=kind,
+                retry_after=getattr(e, "retry_after", None),
+                until=getattr(e, "until", None),
+            ) from e
+
+    async def _failed_result_kind(
+        self, source: str, started: datetime, error: Optional[str]
+    ) -> str:
+        """The kind behind a `status="failed"` result (GNews, PyTrends)."""
+        if "is cooling down" in (error or ""):
+            return "SourceCoolingDown"
+        for status in await _load_statuses():
+            if status.source != source:
+                continue
+            if status.state == connectors.SourceState.COOLING_DOWN:
+                return "SourceCoolingDown"
+            if (
+                status.last_failure_at is not None
+                and status.last_failure_at >= started
+                and status.last_failure_class in SOURCE_ERROR_KINDS
+            ):
+                return status.last_failure_class
+        return "Unexpected"
 
     async def _collect_reddit(
         self,
@@ -159,7 +248,9 @@ class CollectionOrchestrator:
         user_agent = os.getenv(f"{credential_ref}_USER_AGENT", "Daigest/2.0")
 
         if not client_id or not client_secret:
-            raise CollectionError(f"Missing Reddit credentials for {credential_ref}")
+            raise CollectionError(
+                f"Missing Reddit credentials for {credential_ref}", kind="MissingCredentials"
+            )
 
         config = RedditClientConfig(
             client_id=client_id,
@@ -289,7 +380,9 @@ class CollectionOrchestrator:
         phone = os.getenv(f"{credential_ref}_PHONE") or os.getenv(f"{credential_ref}_PHONE_NUMBER")
 
         if not all([api_id, api_hash, phone]):
-            raise CollectionError(f"Missing Telegram credentials for {credential_ref}")
+            raise CollectionError(
+                f"Missing Telegram credentials for {credential_ref}", kind="MissingCredentials"
+            )
 
         # Auth callbacks. Telethon only invokes get_code when there's no valid
         # session (first login or an expired/revoked one). On a headless server
@@ -302,7 +395,8 @@ class CollectionOrchestrator:
                 raise CollectionError(
                     f"Telegram session for {credential_ref} is missing or expired and no "
                     f"interactive terminal is available to enter the login code. Generate the "
-                    f".session file locally (one interactive login) and deploy it, then retry."
+                    f".session file locally (one interactive login) and deploy it, then retry.",
+                    kind="AuthFailed",
                 )
             return input("Enter Telegram login code: ")
 
@@ -363,7 +457,9 @@ class CollectionOrchestrator:
         bearer_token = secret_env(f"{credential_ref}_BEARER_TOKEN")
 
         if not bearer_token:
-            raise CollectionError(f"Missing Twitter credentials for {credential_ref}")
+            raise CollectionError(
+                f"Missing Twitter credentials for {credential_ref}", kind="MissingCredentials"
+            )
 
         config = TwitterClientConfig(bearer_token=bearer_token)
 
@@ -397,7 +493,9 @@ class CollectionOrchestrator:
         api_key = secret_env(f"{credential_ref}_API_KEY")
 
         if not api_key:
-            raise CollectionError(f"Missing GNews credentials for {credential_ref}")
+            raise CollectionError(
+                f"Missing GNews credentials for {credential_ref}", kind="MissingCredentials"
+            )
 
         config = GNewsClientConfig(api_key=api_key)
 
@@ -411,10 +509,14 @@ class CollectionOrchestrator:
 
         # Collect data
         collector = GNewsCollector(config)
+        started = datetime.now(timezone.utc)
         result = await collector.fetch(spec)
 
         if result.status != "success":
-            raise CollectionError(f"GNews API error: {result.error}")
+            raise CollectionError(
+                f"GNews API error: {result.error}",
+                kind=await self._failed_result_kind("gnews", started, result.error),
+            )
 
         return {
             "data": [article.model_dump() for article in result.articles],
@@ -450,10 +552,14 @@ class CollectionOrchestrator:
 
         # Collect data
         collector = PyTrendsCollector(config)
+        started = datetime.now(timezone.utc)
         result = await collector.fetch(spec)
 
         if result.status != "success":
-            raise CollectionError(f"PyTrends error: {result.error}")
+            raise CollectionError(
+                f"PyTrends error: {result.error}",
+                kind=await self._failed_result_kind("pytrends", started, result.error),
+            )
 
         # Serialize trend data
         trends_data = {
@@ -510,6 +616,7 @@ class CollectionOrchestrator:
                     "error": str(result),
                     "source_type": sources[i]["source_type"],
                     "status": "failed",
+                    "error_kind": classify_exception(result),
                 })
             else:
                 processed_results.append(result)
