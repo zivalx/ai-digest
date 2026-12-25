@@ -220,7 +220,9 @@ async def run_backfill(
 
     if scheduler is None:
         from .services.scheduler_service import SchedulerService
-        scheduler = SchedulerService()
+        # Operator-watched, and a long Whisper run may exceed the feeder's collection
+        # timeout, which would discard everything collected for the source: none here.
+        scheduler = SchedulerService(collection_timeout_seconds=0)
     session_factory = session_factory or scheduler.session_factory
     now = now or datetime.now(timezone.utc)
     cutoff = window_start(now, days)

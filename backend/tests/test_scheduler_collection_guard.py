@@ -27,9 +27,14 @@ class SlowOrchestrator(FakeOrchestrator):
     def __init__(self, seconds):
         super().__init__([])
         self.seconds = seconds
+        self.cancelled = False
 
     async def collect(self, source_type, credential_ref, collect_spec, timeframe_days):
-        await asyncio.sleep(self.seconds)
+        try:
+            await asyncio.sleep(self.seconds)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
         return await super().collect(source_type, credential_ref, collect_spec, timeframe_days)
 
 
@@ -40,10 +45,10 @@ def service(session_factory, orchestrator, **kw) -> SchedulerService:
 
 
 async def add_history(session_factory, name, collected, *, age=timedelta(days=1),
-                      channels=("NoamGil",)):
+                      channels=("NoamGil",), status=CycleStatus.COMPLETED):
     async with session_factory() as db:
         db.add(Cycle(
-            id=uuid.uuid4(), name=name, status=CycleStatus.COMPLETED,
+            id=uuid.uuid4(), name=name, status=status,
             started_at=NOW - age, completed_at=NOW - age,
             config_snapshot={"collect_spec": {"channels": list(channels)},
                              "stats": {"collected": collected}},
@@ -61,10 +66,12 @@ async def cycle_stats(session_factory, config, **kw):
 @pytest.mark.asyncio
 async def test_collection_that_hangs_fails_the_cycle_with_kind_timeout(session_factory):
     cfg = await add_config(session_factory)
-    svc = service(session_factory, SlowOrchestrator(10), collection_timeout_seconds=0.05)
+    slow = SlowOrchestrator(10)
+    svc = service(session_factory, slow, collection_timeout_seconds=0.05)
     with pytest.raises(CollectionError) as err:
         await asyncio.wait_for(svc.run_cycle_with_stats(cfg), 2)
     assert err.value.kind == "Timeout" and err.value.source_type == "telegram"
+    assert slow.cancelled
 
     async with session_factory() as db:
         cycle = (await db.execute(select(Cycle))).scalar_one()
@@ -110,6 +117,13 @@ async def test_empty_result_without_history_is_not_flagged(session_factory):
 async def test_history_of_another_channel_does_not_count(session_factory):
     cfg = await add_config(session_factory)
     await add_history(session_factory, "finance-feeder:TG", 4, channels=("Other",))
+    assert (await cycle_stats(session_factory, cfg))["empty_unexpected"] == 0
+
+
+@pytest.mark.asyncio
+async def test_failed_earlier_cycle_does_not_count_as_history(session_factory):
+    cfg = await add_config(session_factory)
+    await add_history(session_factory, "finance-feeder:TG", 4, status=CycleStatus.FAILED)
     assert (await cycle_stats(session_factory, cfg))["empty_unexpected"] == 0
 
 
