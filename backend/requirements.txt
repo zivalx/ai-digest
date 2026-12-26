@@ -19,7 +19,7 @@ pydantic>=2.4.0
 #   pip install -e "../../collectors/collectors[reddit,telegram,youtube,twitter,gnews,pytrends]"
 # To try an unreleased collectors commit in Docker, point the URL (on a branch) at
 # https://github.com/zivalx/collectors/archive/<sha>.tar.gz
-connectors[reddit,telegram,youtube,twitter,gnews,pytrends] @ https://github.com/zivalx/collectors/archive/refs/tags/v0.2.0.tar.gz
+connectors[reddit,telegram,youtube,twitter,gnews,pytrends] @ https://github.com/zivalx/collectors/archive/refs/tags/v0.2.1.tar.gz
 
 # LLM dependencies
 langchain>=0.1.0

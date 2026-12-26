@@ -95,7 +95,7 @@ def test_requirements_pin_connectors_to_the_collectors_tag():
             if l.strip() and not l.lstrip().startswith("#")]
     (line,) = [l for l in reqs if l.lower().startswith("connectors")]
     assert line == ("connectors[reddit,telegram,youtube,twitter,gnews,pytrends] @ "
-                    "https://github.com/zivalx/collectors/archive/refs/tags/v0.2.0.tar.gz")
+                    "https://github.com/zivalx/collectors/archive/refs/tags/v0.2.1.tar.gz")
     assert "@ https://github.com/zivalx/collectors/archive/refs/tags/v" in line
     assert line.endswith(".tar.gz")
     extras = line.split("[", 1)[1].split("]", 1)[0].split(",")
