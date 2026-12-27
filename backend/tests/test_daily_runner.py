@@ -3,8 +3,11 @@ The once-a-day Mac runner (``python -m src.daily_runner``, collector "mac"): per
 one collector run per configured channel, never an interactive prompt. Fakes only.
 """
 import builtins
+import json
 import sys
 from datetime import datetime, timedelta, timezone
+from functools import partial
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,6 +16,7 @@ from collector_fakes import (
     tg_message,
 )
 from src import daily_runner
+from src.run_log import run_log
 from src.services.trender_client import TrenderPushError
 
 
@@ -164,3 +168,23 @@ def test_runner_never_prompts(session_factory, monkeypatch, capsys):
 def test_cli_rejects_unknown_collector():
     with pytest.raises(SystemExit):
         daily_runner.parse_args(["--collector", "server"])
+
+
+@pytest.mark.parametrize("run_status, posted, expected", [
+    ("ok", True, "ok"), ("partial", True, "partial"), ("failed", True, "failed"), ("ok", False, "failed"),
+])
+def test_summary_file_carries_the_run_status(tmp_path, monkeypatch, run_status, posted, expected):
+    report = daily_runner.RunnerReport(
+        runs=[SimpleNamespace(status=run_status, posted=posted, summary=lambda: {})])
+
+    async def fake_run_daily(**_):
+        return report
+
+    monkeypatch.setattr(daily_runner, "build_services", lambda: (None, None))
+    monkeypatch.setattr(daily_runner, "run_daily", fake_run_daily)
+    monkeypatch.setattr(daily_runner, "format_report", lambda r: "")
+    monkeypatch.setattr(daily_runner, "run_log", partial(run_log, log_dir=tmp_path))
+    code = daily_runner.main(["--source", "X"])
+    [summary] = tmp_path.glob("*.summary.json")
+    assert json.loads(summary.read_text())["status"] == expected
+    assert code == report.exit_code()
