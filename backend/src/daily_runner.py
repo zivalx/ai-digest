@@ -71,6 +71,9 @@ class RunnerReport:
             return 3
         return 0
 
+    def status(self) -> str:
+        return {0: "ok", 3: "partial"}.get(self.exit_code(), "failed")
+
 
 def _names(sources: Union[str, Sequence[str], None]) -> List[str]:
     if sources is None:
@@ -230,6 +233,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 report = asyncio.run(run_daily(
                     sources=sources, feeder=feeder, trender_client=trender,
                     collector=args.collector, dry_run=args.dry_run))
+                run.summary["status"] = report.status()  # replaces run_log's "ok" (= did not crash)
                 run.summary["stats"] = {
                     "collector": args.collector, "dry_run": args.dry_run,
                     "runs": [r.summary() for r in report.runs], "plan": report.plan,
