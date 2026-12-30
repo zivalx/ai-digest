@@ -33,7 +33,7 @@ MIN_CONFIDENCE = 0.3
 _STANCES = {"bullish", "bearish", "neutral"}
 
 # Track-record (recommendation) extraction contract version, sent with each call.
-EXTRACTION_VERSION = "tr-2"
+EXTRACTION_VERSION = "tr-3"
 # trender CallIn.conviction default, sent when the model gave no confidence (null would 422).
 CALL_DEFAULT_CONVICTION = 0.5
 
@@ -79,12 +79,14 @@ STRUCTURED_OUTPUT_METHOD = "function_calling"
 class RawPick(BaseModel):
     """One ticker/asset pick as returned by the LLM for a single item."""
 
+    # First on purpose: the model names the company before it picks the ticker.
+    company_name: Optional[str] = Field(
+        default=None, description="Full name of the company/asset you identified; symbol must be "
+        "the ticker of exactly this company. Null only if unknown."
+    )
     symbol: str = Field(description="Ticker symbol, uppercase, e.g. NVDA. No $ prefix. Stocks listed on "
         "the Tel Aviv Stock Exchange (TASE) MUST carry the Yahoo suffix .TA, e.g. "
         "AYAL.TA; US listings have no suffix.")
-    company_name: Optional[str] = Field(
-        default=None, description="Full company/asset name if stated, else null."
-    )
     thesis: str = Field(description="One-sentence summary of the argument for this pick.")
     stance: str = Field(description="One of: bullish, bearish, neutral.")
     sentiment_score: float = Field(
@@ -99,10 +101,12 @@ class RawPick(BaseModel):
         "discussed. Null if unknown or not a video.",
     )
     quote: str = Field(description="The exact sentence/quote supporting the pick.")
-    is_recommendation: bool = Field(
-        default=False,
-        description="True only if the author makes an actionable call (see action). "
-        "False for a mere mention/discussion. If unsure, false.",
+    # None = the model left it out; _to_mention then goes by the action.
+    is_recommendation: Optional[bool] = Field(
+        default=None,
+        description="True only if the author himself makes an actionable call (see action); "
+        "a stated level plus what follows if it breaks is one (action=watch). "
+        "False for a mere mention/discussion or someone else's call. If unsure, false.",
     )
     action: Optional[str] = Field(
         default=None,
@@ -123,7 +127,7 @@ class RawPick(BaseModel):
     trigger_price: Optional[float] = Field(
         default=None,
         description="For action=watch: the level that triggers the call "
-        "(e.g. breakout above X), else null.",
+        "(e.g. breakout above X, \"very close to a breakout at X\"), else null.",
     )
 
 
@@ -155,19 +159,39 @@ SYSTEM_PROMPT = (
     "- Each transcript line may be prefixed with a [Ns] time marker. Set "
     "start_seconds to the marker nearest where the pick is discussed.\n"
     "- quote must be a verbatim snippet from the text.\n"
+    "- Go through every stock the author shows, one by one, also in a fast list of charts "
+    "where each gets only a sentence or two. An index or group he gives a level for counts "
+    "too, under its ETF (Nasdaq = QQQ, S&P 500 = SPY, Magnificent 7 = MAGS).\n"
+    "- Transcripts are speech-to-text: names are often misspelled or written by sound (English "
+    "names in Hebrew letters). First work out the real company and write it in "
+    "company_name; every word of the spoken name must fit it (\"אלי לילי\" = Eli Lilly, LLY; "
+    "\"אלטה ביוטי\" = Ulta Beauty, ULTA). Then give the ticker of that company. If you are "
+    "not sure which company it is, is_recommendation=false.\n"
     "- If there are no genuine picks, return an empty list.\n\n"
     "Recommendations vs mentions:\n"
     "- Set is_recommendation=true ONLY when the author makes an actionable call on "
     "the ticker: says they buy/bought/hold/sell/sold it, or recommends doing so, or "
     "gives a conditional trade plan. Merely discussing a stock (its earnings, why it "
-    "moved today, a chart description, news) is a mention: is_recommendation=false "
-    "and action=null.\n"
+    "moved today, a chart description without a level to act on, news) is a mention: "
+    "is_recommendation=false and action=null.\n"
+    "- A stated level plus what follows if it breaks (a target, an upside potential in "
+    "percent, \"above X it goes to Y\", \"very close to a breakout at X\") is a watch call "
+    "with trigger_price=X, even if the author never says buy. Without a level it is a watch "
+    "only if he says what he waits for, or offers the setup as an entry (\"it is only "
+    "starting to break out, your stop can be close\").\n"
+    "- When the author ranks stocks in tiers, give every stock of the same tier the same "
+    "action, also the ones he spends one sentence on: top tiers = buy (even if he already "
+    "owns it), \"wait for a dip\" = watch, \"pass\" = avoid. A middle tier (\"reasonable\") "
+    "is a call only for stocks he owns (hold).\n"
+    "- Calls of other people that he only reports (a bank's list, a famous investor, an "
+    "analyst's target) are not his calls: is_recommendation=false.\n"
     "- If unsure, is_recommendation=false.\n"
     "- action meanings: buy = recommends buying or says they bought (opens a long); "
     "add = adding to an existing position; hold = still holding / still likes it; "
     "trim = partially selling; sell = exits or recommends selling; short = "
     "recommends shorting / expects a drop; avoid = explicitly says stay away; "
-    "watch = conditional call, e.g. \"if it breaks above X it's a buy\" "
+    "watch = conditional call, e.g. \"if it breaks above X it's a buy\", or waiting for "
+    "something before acting "
     "(common in technical analysis; put X in trigger_price).\n"
     "- Hebrew examples: \"אני קונה\" / \"נכנסתי לפוזיציה\" = buy; \"מוכר\" / "
     "\"יצאתי\" = sell; \"אם תפרוץ מעל X\" = watch (trigger_price=X). A sentence "
@@ -465,7 +489,9 @@ class ExtractionService:
             # Invalid horizon drops only the horizon; trender defaults it from the
             # influencer's style.
             horizon = None
-        is_recommendation = bool(raw.is_recommendation) and action is not None
+        # The action is only filled in for a call, so an action without the (optional) flag is
+        # one; an explicit false wins.
+        is_recommendation = raw.is_recommendation is not False and action is not None
         if not is_recommendation:
             action = None
 

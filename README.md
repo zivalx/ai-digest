@@ -462,7 +462,7 @@ docker exec ai-digest-app python -m src.calls_report --status rejected --csv /da
 ```
 
 Tel Aviv stocks must reach trender as `X.TA` (e.g. `AYAL.TA`); the extraction prompt says so
-(`EXTRACTION_VERSION` tr-2).
+(`EXTRACTION_VERSION` tr-3).
 
 ## Development
 
