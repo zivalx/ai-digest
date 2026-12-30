@@ -127,11 +127,12 @@ class RawPick(BaseModel):
     target_price: Optional[float] = Field(
         default=None, description="Price target the author STATED, else null.")
     stop_price: Optional[float] = Field(
-        default=None, description="Stop-loss price the author STATED, else null.")
+        default=None, description="Stop-loss price, or the level that must hold, the author "
+        "STATED, else null.")
     trigger_price: Optional[float] = Field(
         default=None,
         description="For action=watch: the level that triggers the call "
-        "(e.g. breakout above X, \"very close to a breakout at X\"), else null.",
+        "(e.g. breakout above X), else null. Never a level that must hold.",
     )
 
 
@@ -166,38 +167,36 @@ SYSTEM_PROMPT = (
     "start_seconds to the marker nearest where the pick is discussed.\n"
     "- quote must be a verbatim snippet from the text.\n"
     "- Go through every stock the author shows, one by one, also in a fast list of charts "
-    "where each gets only a sentence or two. An index or group he gives a level for counts "
-    "too, under its ETF (Nasdaq = QQQ, S&P 500 = SPY, Magnificent 7 = MAGS).\n"
-    "- Transcripts are speech-to-text: names are often misspelled or written by sound (English "
-    "names in Hebrew letters). First work out the real company and write it in "
-    "company_name; every word of the spoken name must fit it (\"אלי לילי\" = Eli Lilly, LLY; "
-    "\"אלטה ביוטי\" = Ulta Beauty, ULTA). Then give the ticker of that company. If you are "
-    "not sure which company it is, is_recommendation=false.\n"
+    "where each gets only a sentence or two. An index he gives a level for counts too, under "
+    "its ETF.\n"
+    "- Transcripts are speech-to-text: names are often misspelled or written by sound "
+    "(\"הום דיפו\" = Home Depot, HD). First write the real company in company_name; every word "
+    "of the spoken name must fit it. Then give its ticker. If you are not sure which company "
+    "it is, is_recommendation=false.\n"
     "- If there are no genuine picks, return an empty list.\n\n"
     "Recommendations vs mentions:\n"
     "- Set is_recommendation=true ONLY when the author makes an actionable call on "
     "the ticker: says they buy/bought/hold/sell/sold it, or recommends doing so, or "
     "gives a conditional trade plan. Merely discussing a stock (its earnings, why it "
-    "moved today, a chart description without a level to act on, news) is a mention: "
+    "moved today, news, chart talk with no level and no consequence) is a mention: "
     "is_recommendation=false and action=null.\n"
-    "- A stated level plus what follows if it breaks (a target, an upside potential in "
-    "percent, \"above X it goes to Y\", \"very close to a breakout at X\") is a watch call "
-    "with trigger_price=X, even if the author never says buy. Without a level it is a watch "
-    "only if he says what he waits for, or offers the setup as an entry (\"it is only "
-    "starting to break out, your stop can be close\").\n"
-    "- When the author ranks stocks in tiers, give every stock of the same tier the same "
-    "action, also the ones he spends one sentence on: top tiers = buy (even if he already "
-    "owns it), \"wait for a dip\" = watch, \"pass\" = avoid. A middle tier (\"reasonable\") "
-    "is a call only for stocks he owns (hold).\n"
+    "- A level plus what follows if it breaks (a target, an upside in percent, \"above X it "
+    "goes to Y\") is a watch call with trigger_price=X, even if the author never says buy.\n"
+    "- A level that must hold (\"as long as it stays above X\", \"not below X\") is "
+    "stop_price=X, never a trigger. It does not turn a buy into a watch: a stock he bought or "
+    "calls right to enter now is buy.\n"
+    "- When the author ranks stocks in tiers, every stock of a tier gets the same action, also "
+    "one he spends a sentence on: top = buy (even if he owns it), \"wait\" = watch, \"skip\" = "
+    "avoid; a middle tier is a call (hold) only for stocks he owns.\n"
     "- Calls of other people that he only reports (a bank's list, a famous investor, an "
     "analyst's target) are not his calls: is_recommendation=false.\n"
     "- If unsure, is_recommendation=false.\n"
     "- action meanings: buy = recommends buying or says they bought (opens a long); "
     "add = adding to an existing position; hold = still holding / still likes it; "
     "trim = partially selling; sell = exits or recommends selling; short = "
-    "recommends shorting / expects a drop; avoid = explicitly says stay away; "
-    "watch = conditional call, e.g. \"if it breaks above X it's a buy\", or waiting for "
-    "something before acting "
+    "recommends shorting / expects a drop; avoid = explicitly says stay away or warns "
+    "against buying it; "
+    "watch = conditional call, e.g. \"if it breaks above X it's a buy\" "
     "(common in technical analysis; put X in trigger_price).\n"
     "- Hebrew examples: \"אני קונה\" / \"נכנסתי לפוזיציה\" = buy; \"מוכר\" / "
     "\"יצאתי\" = sell; \"אם תפרוץ מעל X\" = watch (trigger_price=X). A sentence "

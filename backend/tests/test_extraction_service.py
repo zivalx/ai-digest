@@ -444,8 +444,10 @@ def test_system_prompt_covers_levels_chart_lists_rankings_and_other_peoples_call
     from src.services.extraction_service import SYSTEM_PROMPT
     for needle in (
         "even if the author never says buy",   # a level plus what follows is a watch call
+        "is stop_price=X, never a trigger",    # a level that must hold does not make it a watch
+        "no level and no consequence",         # plain chart talk stays a mention
         "fast list of charts",
-        "same tier",
+        "every stock of a tier gets the same action",
         "Calls of other people",
     ):
         assert needle in SYSTEM_PROMPT
