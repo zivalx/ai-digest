@@ -20,7 +20,7 @@ One run covers one channel of one track-record source config:
    the rest under the daily LLM budget. Extraction, storing, the calls and mentions push are
    the feeder's own.
 3. ``POST /collector-runs`` with the ids of every in-window item that is now processed
-   (extracted here, known locally or by trender, or without text): status ``ok``,
+   (extracted here, known locally or by trender): status ``ok``,
    ``partial`` (some items failed collection or extraction, the budget ran out, or a channel
    that usually has items came back empty) or
    ``failed`` (the collection or the cycle failed; still posted so trender records the
@@ -319,7 +319,9 @@ class CollectorRunService:
         if stats.get("collector_failed"):
             problems.append(f"{stats['collector_failed']} item(s) failed collection")
         if detail.get("failed_ids"):
-            problems.append(f"{len(detail['failed_ids'])} item(s) failed extraction")
+            no_text = len(set(detail["failed_ids"]) & set(detail.get("no_text_ids") or []))
+            problems.append(f"{len(detail['failed_ids'])} item(s) failed extraction"
+                            + (f" ({no_text} without text)" if no_text else ""))
         if state.get("budget_reached"):
             run.status, run.error = "partial", BUDGET_REACHED
         elif problems or detail.get("deferred_ids"):

@@ -2,10 +2,12 @@
 Backfill Service - one-off track-record extraction over a channel's back catalog.
 
 The scheduled feeder only sees NEW items. This collects a long window, filters
-out items already processed for the CURRENT ``EXTRACTION_VERSION`` (ledger:
-``track_record_processed``), prints an LLM cost estimate, asks for confirmation,
+out items a backfill already read (ledger: ``track_record_processed``), prints an LLM cost estimate, asks for confirmation,
 extracts, then pushes mentions to discovery and calls to the track record with
-``origin="backfill"``. Bumping the extraction version makes it re-runnable.
+``origin="backfill"``. A new ``EXTRACTION_VERSION`` re-reads nothing by itself: items read
+with an older version are only read again with ``reread_older=True``. trender keeps one call
+per influencer, symbol and item, so a re-read adds newly found symbols but does not change
+calls it already has.
 
 Items whose collection failed, that have no transcript/text, or no publish time
 are reported as unavailable and never ledgered, so a later run retries them.
@@ -60,6 +62,7 @@ class BackfillReport:
     calls_rejected: Dict[str, int] = field(default_factory=dict)  # reason -> count
     items: List[Dict[str, Any]] = field(default_factory=list)
     unavailable: List[Dict[str, Any]] = field(default_factory=list)  # id, title, reason
+    items_older_version: int = 0  # read with an older EXTRACTION_VERSION, left alone
 
 
 def estimate_cost(items: List[Dict[str, Any]], usd_per_mtok: float) -> Tuple[int, float]:
@@ -122,6 +125,7 @@ class BackfillService:
         delay: Optional[float] = None,
         cookies_file: Optional[str] = None,
         no_whisper: bool = False,
+        reread_older: bool = False,
     ) -> BackfillReport:
         async with self.session_factory() as db:
             config = (await db.execute(
@@ -213,21 +217,27 @@ class BackfillService:
                 await self._fail_cycle(db, cycle_id, e)
                 raise
 
-            done = set((await db.execute(
-                select(TrackRecordProcessed.item_id).where(
-                    TrackRecordProcessed.source_type == source_type,
-                    TrackRecordProcessed.extraction_version == EXTRACTION_VERSION,
-                )
-            )).scalars().all())
+            read_with: Dict[str, set] = {}  # item id -> extraction versions
+            for item_id, version in (await db.execute(
+                select(TrackRecordProcessed.item_id, TrackRecordProcessed.extraction_version)
+                .where(TrackRecordProcessed.source_type == source_type)
+            )).all():
+                read_with.setdefault(item_id, set()).add(version)
+            older = {i for i, versions in read_with.items() if EXTRACTION_VERSION not in versions}
+            done = set(read_with) - older if reread_older else set(read_with)
+            older_skipped = 0
             new_items = []
             unavailable = []
             queued: set = set()
             for it in items:
                 item_id = SchedulerService._item_id(it, source_type)
-                if item_id is None or item_id in done or item_id in queued:
+                if item_id is None or item_id in queued:
                     continue
                 queued.add(item_id)
                 reason, too_old = _unavailable_reason(it, source_type, since)
+                if item_id in done:
+                    older_skipped += item_id in older and not reason and not too_old
+                    continue
                 if reason:
                     unavailable.append({"id": item_id, "title": it.get("title"), "reason": reason})
                 elif not too_old:
@@ -245,12 +255,14 @@ class BackfillService:
             ]
             report = BackfillReport(
                 len(items), len(new_items), tokens, cost, 0, dry_run,
-                items=listing, unavailable=unavailable,
+                items=listing, unavailable=unavailable, items_older_version=older_skipped,
             )
             summary = (
                 f"{len(items)} item(s) found, {len(new_items)} new for extraction "
                 f"{EXTRACTION_VERSION} ({len(unavailable)} unavailable); "
                 f"est. {tokens} input tokens (~${cost:.2f})"
+                + (f"; {older_skipped} already read with an older version, not read again"
+                   if older_skipped else "")
             )
             logger.info("Backfill %s: %s", source_config_name, summary)
             proceed = bool(new_items) and not dry_run

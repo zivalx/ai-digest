@@ -9,6 +9,7 @@ Usage (from backend/):
     python scripts/backfill_track_record.py --source-config "Finance YT" --dry-run
     python scripts/backfill_track_record.py --source-config "Finance YT" --since 2025-01-01 --limit 100
     python scripts/backfill_track_record.py --source-config "Finance YT" --from-collected  # no re-collection
+    python scripts/backfill_track_record.py --source-config "Finance YT" --from-collected --reread-older
     python scripts/backfill_track_record.py --repush   # re-send unpushed calls only
 """
 import argparse
@@ -49,6 +50,9 @@ def parse_args(argv=None):
                    help="Netscape cookies.txt for YouTube (overrides collect_spec cookies_file)")
     p.add_argument("--no-whisper", action="store_true",
                    help="YouTube: captions only, no local Whisper fallback (missing ones retry next run)")
+    p.add_argument("--reread-older", action="store_true",
+                   help="also read items again that were read with an older extraction version "
+                        "(costs LLM calls; trender keeps the calls it already has)")
     p.add_argument("--repush", action="store_true",
                    help="only re-send stored calls trender has not accepted (no collection, no LLM)")
     args = p.parse_args(argv)
@@ -112,7 +116,7 @@ async def _main(args, run) -> None:
         args.source_config, args.since, args.limit, args.dry_run, confirm,
         reuse_collected=args.from_collected,
         concurrency=args.concurrency, delay=args.delay, cookies_file=args.cookies,
-        no_whisper=args.no_whisper,
+        no_whisper=args.no_whisper, reread_older=args.reread_older,
     )
     run.summary["stats"] = summarize_report(report)
     for it in report.items:
@@ -125,6 +129,9 @@ async def _main(args, run) -> None:
         f"{report.items_new} new items, ~{report.est_input_tokens} input tokens, "
         f"~${report.est_cost_usd:.2f} (lower bound: transcript tokens only)"
     )
+    if report.items_older_version:
+        print(f"{report.items_older_version} item(s) already read with an older extraction version "
+              "were not read again (--reread-older does)")
     if report.aborted_reason:
         print(f"STOPPED: analysis {report.aborted_reason}. "
               "Nothing else was sent; unprocessed items are retried on the next run.")

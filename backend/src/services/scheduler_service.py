@@ -36,7 +36,7 @@ from sqlalchemy import or_, select
 from .. import run_log
 from ..config import get_settings
 from ..database import AsyncSessionLocal
-from ..models import Cycle, CollectedData, ExtractedMention, SourceConfig
+from ..models import Cycle, CollectedData, ExtractedMention, SourceConfig, TrackRecordProcessed
 from ..models.cycle import CycleStatus
 from .collection_orchestrator import CollectionError, CollectionOrchestrator
 from .extraction_service import ExtractionService
@@ -348,15 +348,17 @@ class SchedulerService:
         and do not enforce a day window, so they may return older ones.
 
         Ledger rule: an item is written to the processed-item ledger only after its
-        mentions were stored, and never when the collector failed on it or the LLM call
-        for it failed. Those items are picked up again by the next run.
+        mentions were stored, and never when the collector failed on it, the LLM call
+        for it failed or it has no text. Those items are picked up again by the next run.
+        Items without text are counted in ``no_text``; except on Telegram (where a post can
+        be just a picture) they also count as ``extraction_failed``.
 
         ``prefilter(new_items)`` (the daily runner and the standby) runs after the local
         ledger filter and returns ``(to_extract, known_elsewhere)``: ``known_elsewhere``
         items (another collector processed them) are ledgered without extraction, and items
         in neither list (e.g. over the LLM budget) are left for a later run. ``detail``, when
         given, is filled with the item ids per outcome (``processed_ids``, ``failed_ids``,
-        ``deferred_ids``, ``known_elsewhere_ids``) and ``calls_sent`` (this cycle's calls
+        ``deferred_ids``, ``known_elsewhere_ids``, ``no_text_ids``) and ``calls_sent`` (this cycle's calls
         trender took).
         """
         days = timeframe_days or self.timeframe_days
@@ -410,6 +412,14 @@ class SchedulerService:
                     i for i in (getattr(self.extraction_service, "last_failed_indexes", None) or [])
                     if 0 <= i < len(to_extract)
                 }
+                no_text_idx = {i for i, it in enumerate(extraction_items)
+                               if not ExtractionService.has_text(it)}
+                stats["no_text"] = len(no_text_idx)
+                # A Telegram post may be only a picture and never get a text: it is retried and
+                # counted, but must not make every run of the channel partial for a week.
+                failed_idx -= no_text_idx
+                if source_type != "telegram":
+                    failed_idx |= no_text_idx
                 stats["extraction_failed"] = len(failed_idx)
 
                 # 5. Build ExtractedMention rows (dedupe before insert).
@@ -422,7 +432,8 @@ class SchedulerService:
                     pending_calls = await self._attach_calls(db, mentions, origin="feeder")
 
                 # 6. Record the ledger (ids only, after the mentions are safe in the DB).
-                ledger = [_slim(it) for i, it in enumerate(to_extract) if i not in failed_idx]
+                ledger = [_slim(it) for i, it in enumerate(to_extract)
+                          if i not in failed_idx | no_text_idx]
                 ledger += [_slim(it) for it in known_elsewhere]
                 db.add(CollectedData(
                     cycle_id=cycle.id,
@@ -444,7 +455,7 @@ class SchedulerService:
                 if detail is not None:
                     self._fill_detail(
                         detail, source_type, usable, to_extract, known_elsewhere, new_items,
-                        failed_idx, pending_calls,
+                        failed_idx, no_text_idx, pending_calls,
                     )
 
                 cycle.status = CycleStatus.COMPLETED
@@ -472,7 +483,7 @@ class SchedulerService:
             return cycle, stats
 
     def _fill_detail(self, detail, source_type, usable, to_extract, known_elsewhere, new_items,
-                     failed_idx, pending_calls) -> None:
+                     failed_idx, no_text_idx, pending_calls) -> None:
         """Item ids per outcome for the collector-run report (see ``run_cycle_with_stats``)."""
         def ids(items):
             return [i for i in (self._item_id(it, source_type) for it in items) if i is not None]
@@ -480,12 +491,14 @@ class SchedulerService:
         failed = ids(it for i, it in enumerate(to_extract) if i in failed_idx)
         handled = {id(it) for it in to_extract} | {id(it) for it in known_elsewhere}
         deferred = ids(it for it in new_items if id(it) not in handled)
-        not_processed = set(failed) | set(deferred)
+        no_text = ids(it for i, it in enumerate(to_extract) if i in no_text_idx)
+        not_processed = set(failed) | set(deferred) | set(no_text)
         detail["failed_ids"] = failed
         detail["deferred_ids"] = deferred
+        detail["no_text_ids"] = no_text
         detail["known_elsewhere_ids"] = ids(known_elsewhere)
-        # Every usable item in the window that is now done: extracted here, skipped as known
-        # (locally or by another collector), or without text (extraction skips those).
+        # Every usable item in the window that is now done: extracted here or skipped as known
+        # (locally or by another collector).
         detail["processed_ids"] = list(dict.fromkeys(
             i for i in ids(usable) if i not in not_processed))
         detail["calls_sent"] = sum(1 for row in pending_calls if row.pushed_calls_to_trender)
@@ -592,7 +605,7 @@ class SchedulerService:
     def _new_stats() -> Dict[str, int]:
         return {
             "collected": 0, "collector_failed": 0, "out_of_window": 0, "already_seen": 0,
-            "new": 0, "extraction_failed": 0, "mentions_found": 0, "mentions_stored": 0,
+            "new": 0, "extraction_failed": 0, "no_text": 0, "mentions_found": 0, "mentions_stored": 0,
             "pushed": 0, "accepted": 0, "rejected": 0, "push_failed": 0,
             "empty_unexpected": 0,
         }
@@ -601,9 +614,10 @@ class SchedulerService:
     # Ledger + mapping helpers
     # ------------------------------------------------------------------ #
     async def _seen_ids(self, db, source_type: str, exclude_cycle_id=None) -> set:
-        """Collect all previously-seen item ids for this source from CollectedData."""
-        # Backfill rows are archives (possibly of declined/dry runs), not proof an
-        # item was processed, so they don't count as "seen" for the feeder.
+        """Item ids of this source that were already read: by a feeder cycle or a backfill."""
+        # Backfill CollectedData rows are archives (possibly of declined/dry runs), not proof
+        # an item was read, so they don't count. What a backfill did read is in
+        # track_record_processed; any extraction version counts.
         query = (
             select(CollectedData)
             .join(Cycle, Cycle.id == CollectedData.cycle_id)
@@ -623,6 +637,10 @@ class SchedulerService:
                 item_id = self._item_id(item, source_type)
                 if item_id is not None:
                     seen.add(item_id)
+        seen.update((await db.execute(
+            select(TrackRecordProcessed.item_id).where(
+                TrackRecordProcessed.source_type == source_type)
+        )).scalars().all())
         return seen
 
     @staticmethod

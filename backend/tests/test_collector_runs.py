@@ -225,3 +225,32 @@ async def test_server_spelling_a_channel_differently_still_skips_the_macs_items(
                      ext, trender, collector="server").run_channel(cfg, "@noamgil", None)
     assert [it["message_link"] for it in ext.received] == ["https://t.me/@noamgil/2"]
     assert sorted(run.item_ids) == ["noamgil:1", "noamgil:2"]
+
+
+@pytest.mark.asyncio
+async def test_blank_telegram_post_is_retried_and_counted_but_the_run_stays_ok(session_factory):
+    """A post with only a picture never gets a text: it must not hold the channel's window back."""
+    cfg = await add_config(session_factory)
+    trender = FakeTrender()
+    run = await _svc(session_factory, FakeOrchestrator([tg_message(1), tg_message(2, text=" ")]),
+                     FakeExtraction(), trender).run_channel(cfg, "NoamGil", None)
+    assert run.status == "ok" and run.stats["no_text"] == 1 and run.stats["extraction_failed"] == 0
+    assert trender.runs[0]["item_ids"] == ["noamgil:1"]
+
+    ext = FakeExtraction()  # the post was edited and has text now
+    await _svc(session_factory, FakeOrchestrator([tg_message(1), tg_message(2)]), ext,
+               FakeTrender()).run_channel(cfg, "NoamGil", None)
+    assert [it["message_link"] for it in ext.received] == ["https://t.me/NoamGil/2"]
+
+
+@pytest.mark.asyncio
+async def test_video_without_text_makes_the_run_partial_and_shows_in_the_report(session_factory):
+    from src.daily_runner import RunnerReport, format_report
+    cfg = await add_config(session_factory, name="YT", source_type="youtube", channels=("@c",))
+    video = {"video_id": "V1", "channel": "C", "title": "t", "transcript": "",
+             "published_at": (NOW - timedelta(hours=5)).isoformat()}
+    run = await _svc(session_factory, FakeOrchestrator([video]), FakeExtraction(),
+                     FakeTrender()).run_channel(cfg, "@c", None)
+    assert run.status == "partial" and "1 without text" in run.error
+    assert run.summary()["stats"]["no_text"] == 1
+    assert "1 without text" in format_report(RunnerReport(runs=[run]))

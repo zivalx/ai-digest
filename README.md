@@ -462,7 +462,9 @@ docker exec ai-digest-app python -m src.calls_report --status rejected --csv /da
 ```
 
 Tel Aviv stocks must reach trender as `X.TA` (e.g. `AYAL.TA`); the extraction prompt says so
-(`EXTRACTION_VERSION` tr-3).
+(`EXTRACTION_VERSION` tr-3). A new extraction version re-reads nothing by itself: items an earlier
+version read are only read again with `scripts/backfill_track_record.py --reread-older`. Each call
+stores the model that answered (`extractor_model`; `alias:<name>` when the CLI did not report one).
 
 ## Development
 

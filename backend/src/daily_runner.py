@@ -205,8 +205,10 @@ def format_report(report: RunnerReport) -> str:
         s = run.stats
         line = (f"  {run.config_name}: {run.source}:{run.channel} {run.status}"
                 f" - seen {run.items_seen}, processed {len(run.item_ids)}, "
-                f"sent to the LLM {s.get('new', 0) - s.get('known_elsewhere', 0) - s.get('deferred', 0)}, "
+                f"sent to the LLM {s.get('new', 0) - s.get('known_elsewhere', 0) - s.get('deferred', 0) - s.get('no_text', 0)}, "
                 f"calls {run.calls_sent}")
+        if s.get("no_text"):
+            line += f", {s['no_text']} without text (retried next run)"
         if run.error:
             line += f" ({run.error})"
         if not run.posted:

@@ -47,4 +47,4 @@ async def test_main_passes_overrides_to_service(monkeypatch):
                            "--delay", "1", "--cookies", "/c.txt", "--no-whisper"])
     await cli.main(args)
     assert (seen["concurrency"], seen["delay"], seen["cookies_file"]) == (2, 1.0, "/c.txt")
-    assert seen["no_whisper"] is True
+    assert seen["no_whisper"] is True and seen["reread_older"] is False

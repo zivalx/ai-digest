@@ -23,7 +23,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +74,10 @@ DEFAULT_LLM_PROVIDERS = "anthropic,xai,deepseek"
 # passing it explicitly there too is a no-op that keeps all providers
 # consistent and explicit.
 STRUCTURED_OUTPUT_METHOD = "function_calling"
+
+
+class NoTextError(ValueError):
+    """The item has no transcript/text, so there is nothing to send to the model."""
 
 
 class RawPick(BaseModel):
@@ -135,6 +139,8 @@ class PickList(BaseModel):
     """Structured-output container: all picks extracted from one item."""
 
     picks: List[RawPick] = Field(default_factory=list)
+    # Not part of the schema the model fills in: which model gave this answer.
+    _answered_by: Optional[str] = PrivateAttr(default=None)
 
 
 SYSTEM_PROMPT = (
@@ -286,10 +292,15 @@ class ExtractionService:
             model_override = self.model if provider == "anthropic" else None
             llm = build_chat_model(provider, model=model_override, temperature=self.temperature)
             structured = llm.with_structured_output(PickList, method=STRUCTURED_OUTPUT_METHOD)
+            configured = model_override or getattr(llm, "model_name", None)
 
         async def _invoke(messages):
             result = await structured.ainvoke(messages)
-            logger.info("Extraction served by provider=%s", provider)
+            # Read right after the await, so another call cannot have replaced it.
+            model = structured.answered_by if provider == CLAUDE_CODE else configured
+            if isinstance(result, PickList):
+                result._answered_by = model
+            logger.info("Extraction served by provider=%s model=%s", provider, model)
             return result
 
         return RunnableLambda(_invoke, name=f"extraction_provider_{provider}")
@@ -351,27 +362,32 @@ class ExtractionService:
         One failure does not stop the batch, but a fatal error (bad API key,
         no access, no credit) or ``MAX_CONSECUTIVE_FAILURES`` failures in a row
         stop it at once: the remaining items are reported through ``on_error``
-        without being sent, and ``self.aborted_reason`` says why.
+        without being sent, and ``self.aborted_reason`` says why. An item without text is
+        a failed item too (``NoTextError``), but it never stops the batch.
 
         Returns a list of mention dicts matching the frozen output contract.
         """
         mentions: List[Dict[str, Any]] = []
-        dropped = 0
+        malformed = 0
+        low_confidence: List[str] = []
         consecutive_failures = 0
         self.aborted_reason = None
         # Positions in ``items`` whose LLM call failed (or that were never tried because the
-        # batch was aborted). The caller keeps those items out of its processed-item ledger
+        # batch was aborted, or have no text). The caller keeps those items out of its processed-item ledger
         # so the next run tries them again.
         self.last_failed_indexes: List[int] = []
 
         for index, item in enumerate(items):
             transcript_text = self._build_transcript(item)
             if not transcript_text:
-                logger.info(
-                    "Skipping item with no transcript/text (source=%s, id=%s)",
+                logger.warning(
+                    "Item has no transcript/text, counted as failed (source=%s, id=%s)",
                     item.get("source"),
                     item.get("video_id") or item.get("message_link"),
                 )
+                self.last_failed_indexes.append(index)
+                if on_error is not None:
+                    on_error(item, NoTextError("no text to extract from"))
                 continue
 
             try:
@@ -399,12 +415,20 @@ class ExtractionService:
             for raw in result.picks:
                 mention = self._to_mention(raw, item)
                 if mention is None:
-                    dropped += 1
+                    confidence = self._clamp(raw.confidence, 0.0, 1.0)
+                    if confidence is not None and confidence < self.min_confidence:
+                        low_confidence.append(f"{raw.symbol} {confidence:.2f}")
+                    else:
+                        malformed += 1
                     continue
+                mention["extractor_model"] = result._answered_by
                 mentions.append(mention)
 
-        if dropped:
-            logger.info("Dropped %d malformed/low-confidence pick(s)", dropped)
+        if low_confidence:
+            logger.info("Dropped %d pick(s) under the confidence limit %g: %s",
+                        len(low_confidence), self.min_confidence, ", ".join(low_confidence))
+        if malformed:
+            logger.info("Dropped %d malformed pick(s)", malformed)
         logger.info("Extraction produced %d mention(s) from %d item(s)", len(mentions), len(items))
         return mentions
 
@@ -430,6 +454,11 @@ class ExtractionService:
         if isinstance(result, dict):
             result = PickList(**result)
         return result
+
+    @classmethod
+    def has_text(cls, item: Dict[str, Any]) -> bool:
+        """Whether an extraction item has anything to send to the model."""
+        return bool(cls._build_transcript(item))
 
     @staticmethod
     def _build_transcript(item: Dict[str, Any]) -> str:
@@ -531,6 +560,8 @@ class ExtractionService:
         Build trender's track-record ``CallIn`` dict from a mention, or None if the
         mention is not a scoreable call (not a recommendation, or missing
         action / said_at / source_item_id / citation.channel / valid source).
+        ``extractor_model`` is only the fallback for a mention that does not say which
+        model gave the answer.
         """
         if not mention.get("is_recommendation") or not mention.get("action"):
             return None
@@ -569,7 +600,7 @@ class ExtractionService:
             "said_at": said_at,
             "said_at_precision": mention.get("said_at_precision") or "datetime",
             "origin": origin,
-            "extractor_model": extractor_model,
+            "extractor_model": mention.get("extractor_model") or extractor_model,
             "extraction_version": EXTRACTION_VERSION,
         }
 
