@@ -164,3 +164,34 @@ async def test_transcript_of_a_video_id_starting_with_a_dash_is_found(session_fa
     folder = _transcript_file(tmp_path / "t", "-aa_B", "found")
     stats = et.export(await et.load_rows(session_factory), tmp_path / "out", transcripts=folder)
     assert stats.from_folder == 1 and stats.blank == 0
+
+
+@pytest.mark.asyncio
+async def test_folder_file_with_its_text_under_another_key_is_used(session_factory, tmp_path):
+    await _store(session_factory, [SLIM])
+    path = tmp_path / "t/youtube/AAA.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"text": "other key"}))
+    et.export(await et.load_rows(session_factory), tmp_path / "out", transcripts=tmp_path / "t")
+    assert json.loads((tmp_path / "out" / A_FILE).read_text())["transcript"] == "other key"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [A_FILE, "fin-guy/index.csv"])
+async def test_an_interrupted_write_leaves_the_old_file_whole(session_factory, tmp_path, monkeypatch, target):
+    await _store(session_factory, ITEMS[:1])
+    et.export(await et.load_rows(session_factory), tmp_path)
+    before = (tmp_path / target).read_bytes()
+    await _store(session_factory, [dict(ITEMS[0], transcript="much newer text")])
+    real = et.os.replace
+
+    def replace(src, dst):
+        if str(dst).endswith(target):
+            raise OSError("disk full")
+        return real(src, dst)
+
+    monkeypatch.setattr(et.os, "replace", replace)
+    with pytest.raises(OSError, match="disk full"):
+        et.export(await et.load_rows(session_factory), tmp_path)
+    assert (tmp_path / target).read_bytes() == before
+    assert not list(tmp_path.rglob("*.tmp"))

@@ -28,7 +28,8 @@ def test_invalid_values_rejected(bad):
 
 
 @pytest.mark.asyncio
-async def test_main_passes_overrides_to_service(monkeypatch):
+@pytest.mark.parametrize("extra,reread", [([], False), (["--reread-older"], True)])
+async def test_main_passes_overrides_to_service(monkeypatch, extra, reread):
     seen = {}
 
     class FakeSvc:
@@ -44,7 +45,7 @@ async def test_main_passes_overrides_to_service(monkeypatch):
     monkeypatch.setattr(cli, "ExtractionService", lambda: None)
     monkeypatch.setattr(cli, "TrenderClient", lambda: None)
     args = cli.parse_args(["--source-config", "X", "--dry-run", "--concurrency", "2",
-                           "--delay", "1", "--cookies", "/c.txt", "--no-whisper"])
+                           "--delay", "1", "--cookies", "/c.txt", "--no-whisper", *extra])
     await cli.main(args)
     assert (seen["concurrency"], seen["delay"], seen["cookies_file"]) == (2, 1.0, "/c.txt")
-    assert seen["no_whisper"] is True and seen["reread_older"] is False
+    assert seen["no_whisper"] is True and seen["reread_older"] is reread

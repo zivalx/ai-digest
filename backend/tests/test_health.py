@@ -379,3 +379,16 @@ def test_critical_sources_come_from_the_environment(monkeypatch):
     assert get_settings().health_critical_sources == ""
     monkeypatch.setenv("HEALTH_CRITICAL_SOURCES", "gnews,twitter")
     assert get_settings().health_critical_sources == "gnews,twitter"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stats,failing", [
+    ({"new": 2, "extraction_failed": 0, "no_text": 2}, []),           # nothing went to the LLM
+    ({"new": 2, "extraction_failed": 1, "no_text": 1}, ["extraction"]),  # all that did was lost
+])
+async def test_items_without_text_are_not_llm_errors(session_factory, stats, failing):
+    await _source(session_factory)
+    await _cycle(session_factory, timedelta(minutes=5), stats=stats)
+    result = await _health(session_factory)
+    assert _failing(result) == failing
+    assert "without text" in str(result)

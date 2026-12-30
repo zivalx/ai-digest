@@ -597,5 +597,28 @@ async def test_new_version_alone_rereads_and_resends_nothing(session_factory):
     asked = []
     report = await _run(svc, confirm=lambda m: asked.append(m) or True)
     assert [e["video_id"] for e in ext.received] == ["BBB"]
-    assert report.items_new == 1 and report.items_older_version == 1
-    assert "1 already read with an older version" in asked[0]
+    assert report.items_new == 1 and report.items_read_before == 1
+    assert "1 already read (by the feeder or an older version)" in asked[0]
+
+
+@pytest.mark.asyncio
+async def test_items_the_feeder_read_are_not_read_again_unless_asked(session_factory):
+    """The daily runner leaves only a ledger row without transcripts, no processed row."""
+    await _config(session_factory)
+    async with session_factory() as db:
+        cycle = Cycle(name="collector-mac:Fin YT", status=CycleStatus.COMPLETED, config_snapshot={})
+        db.add(cycle)
+        await db.flush()
+        db.add(CollectedData(cycle_id=cycle.id, source_type="youtube", item_count=1,
+                             data=[{"video_id": "AAA", "channel": "@fin"}]))
+        await db.commit()
+    svc, _, ext, _ = _svc(session_factory)
+    report = await _run(svc)
+    assert [e["video_id"] for e in ext.received] == ["BBB"]
+    assert report.items_new == 1 and report.items_read_before == 1
+
+    ext.received.clear()
+    report = await _run(svc, reread_older=True)
+    assert [e["video_id"] for e in ext.received] == ["AAA"]  # BBB: current version, done
+    ext.received.clear()
+    assert (await _run(svc, reread_older=True)).items_new == 0 and ext.received == []

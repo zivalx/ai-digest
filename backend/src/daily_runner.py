@@ -208,7 +208,7 @@ def format_report(report: RunnerReport) -> str:
                 f"sent to the LLM {s.get('new', 0) - s.get('known_elsewhere', 0) - s.get('deferred', 0) - s.get('no_text', 0)}, "
                 f"calls {run.calls_sent}")
         if s.get("no_text"):
-            line += f", {s['no_text']} without text (retried next run)"
+            line += f", {s['no_text']} without text (not marked as read, tried again while in the window)"
         if run.error:
             line += f" ({run.error})"
         if not run.posted:

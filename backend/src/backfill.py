@@ -280,7 +280,8 @@ def format_report(report: BackfillReport) -> str:
             continue
         duplicates = s["mentions_found"] - s["mentions_stored"]
         lines.append(
-            f"  extraction failed {s['extraction_failed']}, mentions found {s['mentions_found']}, "
+            f"  extraction failed {s['extraction_failed']}, without text {s.get('no_text', 0)}, "
+            f"mentions found {s['mentions_found']}, "
             f"stored {s['mentions_stored']} ({duplicates} duplicates)"
         )
         lines.append(

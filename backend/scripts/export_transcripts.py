@@ -17,7 +17,9 @@ Usage (from backend/):
 import argparse
 import asyncio
 import csv
+import io
 import json
+import os
 import re
 import sys
 from collections import Counter
@@ -99,15 +101,26 @@ def _read_json(path: Path) -> Dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _write(path: Path, text: str) -> None:
+    """Replace ``path`` in one step, so an interrupted run never leaves half a file."""
+    tmp = path.with_name(f".{path.name}.tmp")
+    try:
+        tmp.write_bytes(text.encode("utf-8"))
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def fill_from_folder(item: Dict[str, Any], source_type: str, item_id: str,
                      transcripts: Path) -> Dict[str, Any]:
     """``item`` with the text of its file in the transcript folder, unchanged if there is none."""
     # The store uses the id as it is (video ids may start with "-", which _safe_id strips).
     name = item_id if re.fullmatch(r"[\w.-]+", item_id) else _safe_id(item_id)
     stored = _read_json(transcripts / source_type / f"{name}.json")
-    if not _text(stored):
+    text = _text(stored)
+    if not text:
         return item
-    return {**item, "transcript": stored["transcript"],
+    return {**item, "transcript": text,
             "transcript_segments": stored.get("segments"),
             "transcript_source": item.get("transcript_source") or stored.get("source")}
 
@@ -155,8 +168,7 @@ def export(rows: List[CollectedData], out_dir: Path, source_type: Optional[str] 
             stats.kept += 1
             chars = len(existing)
         else:
-            path.write_text(json.dumps(rec, ensure_ascii=False, indent=2, default=str),
-                            encoding="utf-8")
+            _write(path, json.dumps(rec, ensure_ascii=False, indent=2, default=str))
             if not chars:
                 stats.blank_by_source[stype] += 1
         index.setdefault(slug, []).append({
@@ -166,11 +178,12 @@ def export(rows: List[CollectedData], out_dir: Path, source_type: Optional[str] 
         })
     for slug, rows_ in index.items():
         rows_.sort(key=lambda r: (r["date"], r["item_id"]))
-        with open(out_dir / slug / "index.csv", "w", encoding="utf-8", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=["date", "item_id", "title", "url",
-                                              "transcript_chars", "file"])
-            w.writeheader()
-            w.writerows(rows_)
+        buffer = io.StringIO(newline="")
+        w = csv.DictWriter(buffer, fieldnames=["date", "item_id", "title", "url",
+                                               "transcript_chars", "file"])
+        w.writeheader()
+        w.writerows(rows_)
+        _write(out_dir / slug / "index.csv", buffer.getvalue())
     return stats
 
 

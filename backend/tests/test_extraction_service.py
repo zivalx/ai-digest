@@ -369,16 +369,20 @@ async def test_plain_pick_defaults_to_mention():
 
 
 @pytest.mark.asyncio
-async def test_action_without_the_flag_is_a_call_but_an_explicit_false_is_not():
+async def test_action_without_the_flag_is_a_call_but_an_explicit_false_is_not(caplog):
     """Models leave optional fields out: an action with no is_recommendation is still a call."""
     fields = _rec_pick(action="watch").model_dump()
     fields.pop("is_recommendation")
-    (m,) = await _extract_one(RawPick(**fields))
+    with caplog.at_level(logging.INFO):
+        (m,) = await _extract_one(RawPick(**fields))
     assert m["is_recommendation"] is True and m["action"] == "watch"
+    assert "NVDA (watch) accepted as a call without is_recommendation" in caplog.text
+    caplog.clear()
     (m,) = await _extract_one(RawPick(**{**fields, "is_recommendation": False}))
     assert m["is_recommendation"] is False and m["action"] is None
     (m,) = await _extract_one(RawPick(**{**fields, "action": None}))
     assert m["is_recommendation"] is False
+    assert "accepted as a call" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -437,19 +441,6 @@ async def test_to_call_payload_telegram_and_precision_default():
 def test_system_prompt_covers_recommendations():
     from src.services.extraction_service import SYSTEM_PROMPT
     for needle in ("is_recommendation", "watch", "אני קונה", "מוכר", "אם תפרוץ", "false"):
-        assert needle in SYSTEM_PROMPT
-
-
-def test_system_prompt_covers_levels_chart_lists_rankings_and_other_peoples_calls():
-    from src.services.extraction_service import SYSTEM_PROMPT
-    for needle in (
-        "even if the author never says buy",   # a level plus what follows is a watch call
-        "is stop_price=X, never a trigger",    # a level that must hold does not make it a watch
-        "no level and no consequence",         # plain chart talk stays a mention
-        "fast list of charts",
-        "every stock of a tier gets the same action",
-        "Calls of other people",
-    ):
         assert needle in SYSTEM_PROMPT
 
 

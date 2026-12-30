@@ -253,4 +253,22 @@ async def test_video_without_text_makes_the_run_partial_and_shows_in_the_report(
                      FakeTrender()).run_channel(cfg, "@c", None)
     assert run.status == "partial" and "1 without text" in run.error
     assert run.summary()["stats"]["no_text"] == 1
-    assert "1 without text" in format_report(RunnerReport(runs=[run]))
+    text = format_report(RunnerReport(runs=[run]))
+    assert "1 without text" in text and "retried next run" not in text
+
+
+@pytest.mark.asyncio
+async def test_a_run_with_a_blank_video_does_not_move_the_local_window(session_factory):
+    cfg = await add_config(session_factory, name="YT", source_type="youtube", channels=("@c",))
+    video = {"video_id": "V1", "channel": "C", "title": "t", "transcript": "",
+             "published_at": (NOW - timedelta(hours=5)).isoformat()}
+    svc = _svc(session_factory, FakeOrchestrator([video]), FakeExtraction(), FakeTrender(),
+               window_source="local")
+    await svc.run_channel(cfg, "@c", None)
+    assert await svc.last_local_ok(cfg, "@c") is None
+
+    tg = await add_config(session_factory)
+    svc = _svc(session_factory, FakeOrchestrator([tg_message(2, text="")]), FakeExtraction(),
+               FakeTrender(), window_source="local")
+    await svc.run_channel(tg, "NoamGil", None)
+    assert await svc.last_local_ok(tg, "NoamGil") == NOW

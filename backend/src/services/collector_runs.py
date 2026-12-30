@@ -21,7 +21,7 @@ One run covers one channel of one track-record source config:
    the feeder's own.
 3. ``POST /collector-runs`` with the ids of every in-window item that is now processed
    (extracted here, known locally or by trender): status ``ok``,
-   ``partial`` (some items failed collection or extraction, the budget ran out, or a channel
+   ``partial`` (some items failed collection or extraction, a video has no text, the budget ran out, or a channel
    that usually has items came back empty) or
    ``failed`` (the collection or the cycle failed; still posted so trender records the
    attempt). A run trender refuses (e.g. 422 unmapped channel) is logged, never raised.
@@ -61,6 +61,12 @@ WINDOW_SOURCES = ("freshness", "local")
 LOCAL_RUNS_SCANNED = 1000
 # Failure counters: any of them non-zero makes a run partial.
 _PARTIAL_STATS = ("collector_failed", "extraction_failed", "deferred", "empty_unexpected")
+
+
+def partial_stats(source_type: str) -> Tuple[str, ...]:
+    """An item without text makes a run partial too, except on Telegram: a post can be just a
+    picture and never get a text, and must not hold the channel's window back for a week."""
+    return _PARTIAL_STATS if source_type == "telegram" else _PARTIAL_STATS + ("no_text",)
 
 
 def window_since(last_ok_at: Optional[datetime], now: datetime) -> datetime:
@@ -222,7 +228,7 @@ class CollectorRunService:
             snapshot = snapshot if isinstance(snapshot, dict) else {}
             channels = (snapshot.get("collect_spec") or {}).get("channels")
             stats = snapshot.get("stats") or {}
-            if channels != [configured] or any(stats.get(k) for k in _PARTIAL_STATS):
+            if channels != [configured] or any(stats.get(k) for k in partial_stats(config.source_type)):
                 continue
             started = started if started.tzinfo else started.replace(tzinfo=timezone.utc)
             if started < reach:
@@ -319,9 +325,9 @@ class CollectorRunService:
         if stats.get("collector_failed"):
             problems.append(f"{stats['collector_failed']} item(s) failed collection")
         if detail.get("failed_ids"):
-            no_text = len(set(detail["failed_ids"]) & set(detail.get("no_text_ids") or []))
-            problems.append(f"{len(detail['failed_ids'])} item(s) failed extraction"
-                            + (f" ({no_text} without text)" if no_text else ""))
+            problems.append(f"{len(detail['failed_ids'])} item(s) failed extraction")
+        if stats.get("no_text") and "no_text" in partial_stats(run.source):
+            problems.append(f"{stats['no_text']} without text")
         if state.get("budget_reached"):
             run.status, run.error = "partial", BUDGET_REACHED
         elif problems or detail.get("deferred_ids"):

@@ -51,7 +51,7 @@ def parse_args(argv=None):
     p.add_argument("--no-whisper", action="store_true",
                    help="YouTube: captions only, no local Whisper fallback (missing ones retry next run)")
     p.add_argument("--reread-older", action="store_true",
-                   help="also read items again that were read with an older extraction version "
+                   help="also read items again that the feeder or an older extraction version read "
                         "(costs LLM calls; trender keeps the calls it already has)")
     p.add_argument("--repush", action="store_true",
                    help="only re-send stored calls trender has not accepted (no collection, no LLM)")
@@ -129,8 +129,8 @@ async def _main(args, run) -> None:
         f"{report.items_new} new items, ~{report.est_input_tokens} input tokens, "
         f"~${report.est_cost_usd:.2f} (lower bound: transcript tokens only)"
     )
-    if report.items_older_version:
-        print(f"{report.items_older_version} item(s) already read with an older extraction version "
+    if report.items_read_before:
+        print(f"{report.items_read_before} item(s) already read by the feeder or an older version "
               "were not read again (--reread-older does)")
     if report.aborted_reason:
         print(f"STOPPED: analysis {report.aborted_reason}. "

@@ -192,10 +192,12 @@ async def _extraction_check(db):
     stats = (row or {}).get("stats") if isinstance(row, dict) else None
     if not stats or not stats.get("new"):
         return _check(True, "nothing to extract in the last cycle")
-    failed, new = stats.get("extraction_failed", 0), stats["new"]
-    if failed >= new:
-        return _check(False, f"the last cycle lost all {new} new item(s) to LLM errors")
-    return _check(True, f"{failed} of {new} item(s) failed in the last cycle")
+    failed, no_text = stats.get("extraction_failed", 0), stats.get("no_text", 0)
+    sent = stats["new"] - no_text  # items without text never reach the LLM
+    note = f" ({no_text} more without text)" if no_text else ""
+    if failed and failed >= sent:
+        return _check(False, f"the last cycle lost all {sent} new item(s) to LLM errors{note}")
+    return _check(True, f"{failed} of {sent} item(s) failed in the last cycle{note}")
 
 
 async def _push_check(db, settings: FeederSettings, now: datetime):

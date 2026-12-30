@@ -522,6 +522,8 @@ class ExtractionService:
         is_recommendation = raw.is_recommendation is not False and action is not None
         if not is_recommendation:
             action = None
+        elif raw.is_recommendation is None:
+            logger.info("%s (%s) accepted as a call without is_recommendation", symbol, action)
 
         context = raw.thesis or ""
         if raw.quote:

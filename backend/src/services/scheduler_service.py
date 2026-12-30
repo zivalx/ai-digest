@@ -350,8 +350,8 @@ class SchedulerService:
         Ledger rule: an item is written to the processed-item ledger only after its
         mentions were stored, and never when the collector failed on it, the LLM call
         for it failed or it has no text. Those items are picked up again by the next run.
-        Items without text are counted in ``no_text``; except on Telegram (where a post can
-        be just a picture) they also count as ``extraction_failed``.
+        Items without text are counted in ``no_text``, not in ``extraction_failed`` (they
+        never reached the LLM).
 
         ``prefilter(new_items)`` (the daily runner and the standby) runs after the local
         ledger filter and returns ``(to_extract, known_elsewhere)``: ``known_elsewhere``
@@ -415,11 +415,7 @@ class SchedulerService:
                 no_text_idx = {i for i, it in enumerate(extraction_items)
                                if not ExtractionService.has_text(it)}
                 stats["no_text"] = len(no_text_idx)
-                # A Telegram post may be only a picture and never get a text: it is retried and
-                # counted, but must not make every run of the channel partial for a week.
                 failed_idx -= no_text_idx
-                if source_type != "telegram":
-                    failed_idx |= no_text_idx
                 stats["extraction_failed"] = len(failed_idx)
 
                 # 5. Build ExtractedMention rows (dedupe before insert).

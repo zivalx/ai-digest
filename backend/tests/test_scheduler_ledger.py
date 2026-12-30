@@ -413,8 +413,8 @@ async def test_video_without_text_is_failed_and_retried(session_factory, blank):
     svc = _svc(session_factory, [_video("OK"), empty])
     detail = {}
     _, stats = await svc.run_cycle_with_stats(cfg, detail=detail)
-    assert stats["no_text"] == 1 and stats["extraction_failed"] == 1
-    assert detail["failed_ids"] == ["EMPTY"] and detail["processed_ids"] == ["OK"]
+    assert stats["no_text"] == 1 and stats["extraction_failed"] == 0
+    assert detail["no_text_ids"] == ["EMPTY"] and detail["failed_ids"] == [] and detail["processed_ids"] == ["OK"]
     assert await _ledger_ids(session_factory) == {"OK"}
 
     ext = FakeExtraction()  # next run: the text is there now

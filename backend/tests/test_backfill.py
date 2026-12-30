@@ -297,3 +297,13 @@ def test_timeframe_sets_days_back_for_youtube_and_telegram():
     assert apply(orch, "telegram", {}, 5)["days_back"] == 5
     assert apply(orch, "telegram", {"days_back": 30}, 5)["days_back"] == 30  # explicit spec wins
     assert "days_back" not in apply(orch, "reddit", {}, 5)
+
+
+@pytest.mark.asyncio
+async def test_a_video_without_text_does_not_leave_the_backfill_unfinished(session_factory):
+    await _add_config(session_factory)
+    video = {**_video("A", 1), "transcript": "", "transcript_segments": []}
+    report = await backfill.run_backfill(days=30, scheduler=_scheduler(session_factory, [video]),
+                                         session_factory=session_factory, now=NOW)
+    assert report.exit_code() == 0
+    assert "without text 1" in backfill.format_report(report)
