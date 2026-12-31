@@ -442,6 +442,9 @@ When the Mac posts again the channel is fresh and the standby is idle. The chann
 finance, track-record source config's `channels` (its `enabled` flag is not needed).
 `/health/deep` shows `standby: disabled | idle | covering <channels> | budget reached` and never
 degrades because of it (stale channels page from trender).
+Known gap: items read by a backfill are not in trender's item ledger (only collector runs report
+their ids), so a standby on another database can read a recently backfilled video once more. That
+costs an LLM call; trender keeps the call it already has for the same symbol and item.
 
 ### Run logs and the calls report
 
@@ -462,7 +465,9 @@ docker exec ai-digest-app python -m src.calls_report --status rejected --csv /da
 ```
 
 Tel Aviv stocks must reach trender as `X.TA` (e.g. `AYAL.TA`); the extraction prompt says so
-(`EXTRACTION_VERSION` tr-2).
+(`EXTRACTION_VERSION` tr-3). A new extraction version re-reads nothing by itself: items the
+feeder or an earlier version read are only read again with `scripts/backfill_track_record.py --reread-older`. Each call
+stores the model that answered (`extractor_model`; `alias:<name>` when the CLI did not report one).
 
 ## Development
 

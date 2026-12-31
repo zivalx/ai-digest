@@ -1,6 +1,8 @@
 """
 ExtractionService tests with a stubbed LLM (no real Claude call).
 """
+import logging
+
 import pytest
 
 from src.services.extraction_service import EXTRACTION_VERSION, ExtractionService, PickList, RawPick
@@ -367,6 +369,23 @@ async def test_plain_pick_defaults_to_mention():
 
 
 @pytest.mark.asyncio
+async def test_action_without_the_flag_is_a_call_but_an_explicit_false_is_not(caplog):
+    """Models leave optional fields out: an action with no is_recommendation is still a call."""
+    fields = _rec_pick(action="watch").model_dump()
+    fields.pop("is_recommendation")
+    with caplog.at_level(logging.INFO):
+        (m,) = await _extract_one(RawPick(**fields))
+    assert m["is_recommendation"] is True and m["action"] == "watch"
+    assert "NVDA (watch) accepted as a call without is_recommendation" in caplog.text
+    caplog.clear()
+    (m,) = await _extract_one(RawPick(**{**fields, "is_recommendation": False}))
+    assert m["is_recommendation"] is False and m["action"] is None
+    (m,) = await _extract_one(RawPick(**{**fields, "action": None}))
+    assert m["is_recommendation"] is False
+    assert "accepted as a call" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_to_call_payload_none_for_mentions():
     pick = _rec_pick(is_recommendation=False)
     (m,) = await _extract_one(pick)
@@ -399,7 +418,7 @@ async def test_to_call_payload_shape():
         "citation", "source_item_id", "said_at", "said_at_precision", "origin",
         "extractor_model", "extraction_version",
     }
-    assert p["extraction_version"] == EXTRACTION_VERSION == "tr-2"
+    assert p["extraction_version"] == EXTRACTION_VERSION == "tr-3"
     assert p["conviction"] == 0.8
     assert p["source_item_id"] == "VID1"
     assert p["citation"]["channel"] == "@micha"
@@ -573,3 +592,30 @@ async def test_ta_suffixed_symbol_survives_extraction_and_reaches_the_call_paylo
     (mention,) = await ExtractionService(structured_llm=_LLM()).extract([item])
     assert mention["symbol"] == "AYAL.TA"
     assert ExtractionService.to_call_payload(mention, "feeder", "m")["symbol"] == "AYAL.TA"
+
+
+@pytest.mark.asyncio
+async def test_picks_under_the_confidence_limit_are_logged_with_their_symbols(caplog):
+    picks = PickList(picks=[_rec_pick(symbol="AAA", confidence=0.1),
+                            _rec_pick(symbol="BBB", confidence=0.25),
+                            _rec_pick(symbol="CCC", stance="sideways"),
+                            _rec_pick(symbol="DDD")])
+    svc = ExtractionService(structured_llm=FakeStructuredLLM(picks), min_confidence=0.3)
+    with caplog.at_level(logging.INFO):
+        assert [m["symbol"] for m in await svc.extract([_YT_ITEM])] == ["DDD"]
+    text = caplog.text
+    assert "2 pick(s) under the confidence limit 0.3: AAA 0.10, BBB 0.25" in text
+    assert "Dropped 1 malformed pick(s)" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [None, "", "  \n "])
+async def test_item_without_text_is_a_failed_item_and_does_not_stop_the_batch(text):
+    fake = FakeStructuredLLM(PickList(picks=[]))
+    svc = ExtractionService(structured_llm=fake)
+    blank = {**_YT_ITEM, "transcript": text}
+    errors = []
+    await svc.extract([blank] * 4 + [_YT_ITEM], on_error=lambda it, e: errors.append(str(e)))
+    assert svc.last_failed_indexes == [0, 1, 2, 3]
+    assert len(fake.calls) == 1 and svc.aborted_reason is None
+    assert errors == ["no text to extract from"] * 4

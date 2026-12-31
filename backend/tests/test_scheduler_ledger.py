@@ -11,8 +11,11 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
-from src.models import CollectedData, ExtractedMention, SourceConfig
+from src.models import (
+    CollectedData, Cycle, ExtractedMention, SourceConfig, TrackRecordProcessed,
+)
 from src.models.cycle import CycleStatus
+from src.services.extraction_service import EXTRACTION_VERSION
 from src.services.scheduler_service import PUSH_BATCH_SIZE, SchedulerService
 from src.services.trender_client import TrenderPushError
 
@@ -376,3 +379,45 @@ async def test_mentions_trender_refused_as_invalid_are_not_retried(session_facto
     trender = PoisonTrender("POISON")
     await _svc(session_factory, [], trender=trender).run_finance_cycle(cfg)
     assert trender.batches == []
+
+
+@pytest.mark.asyncio
+async def test_items_a_backfill_already_read_are_not_read_again(session_factory):
+    """Read by a backfill (any extraction version) = seen. Only collected by one = not seen."""
+    cfg = await _config(session_factory)
+    async with session_factory() as db:
+        cycle = Cycle(name="backfill:Finance", status=CycleStatus.COMPLETED, config_snapshot={})
+        db.add(cycle)
+        await db.flush()
+        db.add(CollectedData(cycle_id=cycle.id, source_type="youtube", item_count=3,
+                             data=[_video("READ"), _video("OLDREAD"), _video("DECLINED")]))
+        db.add(TrackRecordProcessed(source_type="youtube", item_id="READ",
+                                    extraction_version=EXTRACTION_VERSION))
+        db.add(TrackRecordProcessed(source_type="youtube", item_id="OLDREAD",
+                                    extraction_version="tr-0"))
+        db.add(TrackRecordProcessed(source_type="telegram", item_id="NEW",
+                                    extraction_version=EXTRACTION_VERSION))
+        await db.commit()
+    ext = FakeExtraction()
+    svc = _svc(session_factory, [_video(v) for v in ("READ", "OLDREAD", "DECLINED", "NEW")], ext)
+    _, stats = await svc.run_cycle_with_stats(cfg)
+    assert [it["video_id"] for it in ext.received] == ["DECLINED", "NEW"]
+    assert stats["already_seen"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blank", ["", "  \n"])
+async def test_video_without_text_is_failed_and_retried(session_factory, blank):
+    cfg = await _config(session_factory)
+    empty = _video("EMPTY", transcript=blank, transcript_segments=[])
+    svc = _svc(session_factory, [_video("OK"), empty])
+    detail = {}
+    _, stats = await svc.run_cycle_with_stats(cfg, detail=detail)
+    assert stats["no_text"] == 1 and stats["extraction_failed"] == 0
+    assert detail["no_text_ids"] == ["EMPTY"] and detail["failed_ids"] == [] and detail["processed_ids"] == ["OK"]
+    assert await _ledger_ids(session_factory) == {"OK"}
+
+    ext = FakeExtraction()  # next run: the text is there now
+    svc = _svc(session_factory, [_video("OK"), _video("EMPTY")], ext)
+    await svc.run_cycle_with_stats(cfg)
+    assert [it["video_id"] for it in ext.received] == ["EMPTY"]

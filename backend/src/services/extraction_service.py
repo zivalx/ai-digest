@@ -23,7 +23,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +33,7 @@ MIN_CONFIDENCE = 0.3
 _STANCES = {"bullish", "bearish", "neutral"}
 
 # Track-record (recommendation) extraction contract version, sent with each call.
-EXTRACTION_VERSION = "tr-2"
+EXTRACTION_VERSION = "tr-3"
 # trender CallIn.conviction default, sent when the model gave no confidence (null would 422).
 CALL_DEFAULT_CONVICTION = 0.5
 
@@ -76,15 +76,21 @@ DEFAULT_LLM_PROVIDERS = "anthropic,xai,deepseek"
 STRUCTURED_OUTPUT_METHOD = "function_calling"
 
 
+class NoTextError(ValueError):
+    """The item has no transcript/text, so there is nothing to send to the model."""
+
+
 class RawPick(BaseModel):
     """One ticker/asset pick as returned by the LLM for a single item."""
 
+    # First on purpose: the model names the company before it picks the ticker.
+    company_name: Optional[str] = Field(
+        default=None, description="Full name of the company/asset you identified; symbol must be "
+        "the ticker of exactly this company. Null only if unknown."
+    )
     symbol: str = Field(description="Ticker symbol, uppercase, e.g. NVDA. No $ prefix. Stocks listed on "
         "the Tel Aviv Stock Exchange (TASE) MUST carry the Yahoo suffix .TA, e.g. "
         "AYAL.TA; US listings have no suffix.")
-    company_name: Optional[str] = Field(
-        default=None, description="Full company/asset name if stated, else null."
-    )
     thesis: str = Field(description="One-sentence summary of the argument for this pick.")
     stance: str = Field(description="One of: bullish, bearish, neutral.")
     sentiment_score: float = Field(
@@ -99,10 +105,12 @@ class RawPick(BaseModel):
         "discussed. Null if unknown or not a video.",
     )
     quote: str = Field(description="The exact sentence/quote supporting the pick.")
-    is_recommendation: bool = Field(
-        default=False,
-        description="True only if the author makes an actionable call (see action). "
-        "False for a mere mention/discussion. If unsure, false.",
+    # None = the model left it out; _to_mention then goes by the action.
+    is_recommendation: Optional[bool] = Field(
+        default=None,
+        description="True only if the author himself makes an actionable call (see action); "
+        "a stated level plus what follows if it breaks is one (action=watch). "
+        "False for a mere mention/discussion or someone else's call. If unsure, false.",
     )
     action: Optional[str] = Field(
         default=None,
@@ -119,11 +127,12 @@ class RawPick(BaseModel):
     target_price: Optional[float] = Field(
         default=None, description="Price target the author STATED, else null.")
     stop_price: Optional[float] = Field(
-        default=None, description="Stop-loss price the author STATED, else null.")
+        default=None, description="Stop-loss price, or the level that must hold, the author "
+        "STATED, else null.")
     trigger_price: Optional[float] = Field(
         default=None,
         description="For action=watch: the level that triggers the call "
-        "(e.g. breakout above X), else null.",
+        "(e.g. breakout above X), else null. Never a level that must hold.",
     )
 
 
@@ -131,6 +140,8 @@ class PickList(BaseModel):
     """Structured-output container: all picks extracted from one item."""
 
     picks: List[RawPick] = Field(default_factory=list)
+    # Not part of the schema the model fills in: which model gave this answer.
+    _answered_by: Optional[str] = PrivateAttr(default=None)
 
 
 SYSTEM_PROMPT = (
@@ -155,18 +166,36 @@ SYSTEM_PROMPT = (
     "- Each transcript line may be prefixed with a [Ns] time marker. Set "
     "start_seconds to the marker nearest where the pick is discussed.\n"
     "- quote must be a verbatim snippet from the text.\n"
+    "- Go through every stock the author shows, one by one, also in a fast list of charts "
+    "where each gets only a sentence or two. An index he gives a level for counts too, under "
+    "its ETF.\n"
+    "- Transcripts are speech-to-text: names are often misspelled or written by sound "
+    "(\"הום דיפו\" = Home Depot, HD). First write the real company in company_name; every word "
+    "of the spoken name must fit it. Then give its ticker. If you are not sure which company "
+    "it is, is_recommendation=false.\n"
     "- If there are no genuine picks, return an empty list.\n\n"
     "Recommendations vs mentions:\n"
     "- Set is_recommendation=true ONLY when the author makes an actionable call on "
     "the ticker: says they buy/bought/hold/sell/sold it, or recommends doing so, or "
     "gives a conditional trade plan. Merely discussing a stock (its earnings, why it "
-    "moved today, a chart description, news) is a mention: is_recommendation=false "
-    "and action=null.\n"
+    "moved today, news, chart talk with no level and no consequence) is a mention: "
+    "is_recommendation=false and action=null.\n"
+    "- A level plus what follows if it breaks (a target, an upside in percent, \"above X it "
+    "goes to Y\") is a watch call with trigger_price=X, even if the author never says buy.\n"
+    "- A level that must hold (\"as long as it stays above X\", \"not below X\") is "
+    "stop_price=X, never a trigger. It does not turn a buy into a watch: a stock he bought or "
+    "calls right to enter now is buy.\n"
+    "- When the author ranks stocks in tiers, every stock of a tier gets the same action, also "
+    "one he spends a sentence on: top = buy (even if he owns it), \"wait\" = watch, \"skip\" = "
+    "avoid; a middle tier is a call (hold) only for stocks he owns.\n"
+    "- Calls of other people that he only reports (a bank's list, a famous investor, an "
+    "analyst's target) are not his calls: is_recommendation=false.\n"
     "- If unsure, is_recommendation=false.\n"
     "- action meanings: buy = recommends buying or says they bought (opens a long); "
     "add = adding to an existing position; hold = still holding / still likes it; "
     "trim = partially selling; sell = exits or recommends selling; short = "
-    "recommends shorting / expects a drop; avoid = explicitly says stay away; "
+    "recommends shorting / expects a drop; avoid = explicitly says stay away or warns "
+    "against buying it; "
     "watch = conditional call, e.g. \"if it breaks above X it's a buy\" "
     "(common in technical analysis; put X in trigger_price).\n"
     "- Hebrew examples: \"אני קונה\" / \"נכנסתי לפוזיציה\" = buy; \"מוכר\" / "
@@ -262,10 +291,15 @@ class ExtractionService:
             model_override = self.model if provider == "anthropic" else None
             llm = build_chat_model(provider, model=model_override, temperature=self.temperature)
             structured = llm.with_structured_output(PickList, method=STRUCTURED_OUTPUT_METHOD)
+            configured = model_override or getattr(llm, "model_name", None)
 
         async def _invoke(messages):
             result = await structured.ainvoke(messages)
-            logger.info("Extraction served by provider=%s", provider)
+            # Read right after the await, so another call cannot have replaced it.
+            model = structured.answered_by if provider == CLAUDE_CODE else configured
+            if isinstance(result, PickList):
+                result._answered_by = model
+            logger.info("Extraction served by provider=%s model=%s", provider, model)
             return result
 
         return RunnableLambda(_invoke, name=f"extraction_provider_{provider}")
@@ -327,27 +361,32 @@ class ExtractionService:
         One failure does not stop the batch, but a fatal error (bad API key,
         no access, no credit) or ``MAX_CONSECUTIVE_FAILURES`` failures in a row
         stop it at once: the remaining items are reported through ``on_error``
-        without being sent, and ``self.aborted_reason`` says why.
+        without being sent, and ``self.aborted_reason`` says why. An item without text is
+        a failed item too (``NoTextError``), but it never stops the batch.
 
         Returns a list of mention dicts matching the frozen output contract.
         """
         mentions: List[Dict[str, Any]] = []
-        dropped = 0
+        malformed = 0
+        low_confidence: List[str] = []
         consecutive_failures = 0
         self.aborted_reason = None
         # Positions in ``items`` whose LLM call failed (or that were never tried because the
-        # batch was aborted). The caller keeps those items out of its processed-item ledger
+        # batch was aborted, or have no text). The caller keeps those items out of its processed-item ledger
         # so the next run tries them again.
         self.last_failed_indexes: List[int] = []
 
         for index, item in enumerate(items):
             transcript_text = self._build_transcript(item)
             if not transcript_text:
-                logger.info(
-                    "Skipping item with no transcript/text (source=%s, id=%s)",
+                logger.warning(
+                    "Item has no transcript/text, counted as failed (source=%s, id=%s)",
                     item.get("source"),
                     item.get("video_id") or item.get("message_link"),
                 )
+                self.last_failed_indexes.append(index)
+                if on_error is not None:
+                    on_error(item, NoTextError("no text to extract from"))
                 continue
 
             try:
@@ -375,12 +414,20 @@ class ExtractionService:
             for raw in result.picks:
                 mention = self._to_mention(raw, item)
                 if mention is None:
-                    dropped += 1
+                    confidence = self._clamp(raw.confidence, 0.0, 1.0)
+                    if confidence is not None and confidence < self.min_confidence:
+                        low_confidence.append(f"{raw.symbol} {confidence:.2f}")
+                    else:
+                        malformed += 1
                     continue
+                mention["extractor_model"] = result._answered_by
                 mentions.append(mention)
 
-        if dropped:
-            logger.info("Dropped %d malformed/low-confidence pick(s)", dropped)
+        if low_confidence:
+            logger.info("Dropped %d pick(s) under the confidence limit %g: %s",
+                        len(low_confidence), self.min_confidence, ", ".join(low_confidence))
+        if malformed:
+            logger.info("Dropped %d malformed pick(s)", malformed)
         logger.info("Extraction produced %d mention(s) from %d item(s)", len(mentions), len(items))
         return mentions
 
@@ -406,6 +453,11 @@ class ExtractionService:
         if isinstance(result, dict):
             result = PickList(**result)
         return result
+
+    @classmethod
+    def has_text(cls, item: Dict[str, Any]) -> bool:
+        """Whether an extraction item has anything to send to the model."""
+        return bool(cls._build_transcript(item))
 
     @staticmethod
     def _build_transcript(item: Dict[str, Any]) -> str:
@@ -465,9 +517,13 @@ class ExtractionService:
             # Invalid horizon drops only the horizon; trender defaults it from the
             # influencer's style.
             horizon = None
-        is_recommendation = bool(raw.is_recommendation) and action is not None
+        # The action is only filled in for a call, so an action without the (optional) flag is
+        # one; an explicit false wins.
+        is_recommendation = raw.is_recommendation is not False and action is not None
         if not is_recommendation:
             action = None
+        elif raw.is_recommendation is None:
+            logger.info("%s (%s) accepted as a call without is_recommendation", symbol, action)
 
         context = raw.thesis or ""
         if raw.quote:
@@ -505,6 +561,8 @@ class ExtractionService:
         Build trender's track-record ``CallIn`` dict from a mention, or None if the
         mention is not a scoreable call (not a recommendation, or missing
         action / said_at / source_item_id / citation.channel / valid source).
+        ``extractor_model`` is only the fallback for a mention that does not say which
+        model gave the answer.
         """
         if not mention.get("is_recommendation") or not mention.get("action"):
             return None
@@ -543,7 +601,7 @@ class ExtractionService:
             "said_at": said_at,
             "said_at_precision": mention.get("said_at_precision") or "datetime",
             "origin": origin,
-            "extractor_model": extractor_model,
+            "extractor_model": mention.get("extractor_model") or extractor_model,
             "extraction_version": EXTRACTION_VERSION,
         }
 

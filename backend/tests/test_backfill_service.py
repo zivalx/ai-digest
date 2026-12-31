@@ -111,8 +111,9 @@ def _svc(session_factory, data=DATA, ext=None, trender=None):
     return BackfillService(orch, ext, trender, session_factory), orch, ext, trender
 
 
-def _run(svc, dry_run=False, confirm=lambda m: True, since=None, limit=50):
-    return svc.run("Fin YT", since or date.today() - timedelta(days=100), limit, dry_run, confirm)
+def _run(svc, dry_run=False, confirm=lambda m: True, since=None, limit=50, **kw):
+    return svc.run("Fin YT", since or date.today() - timedelta(days=100), limit, dry_run, confirm,
+                   **kw)
 
 
 async def _ledger(session_factory):
@@ -166,14 +167,14 @@ async def test_ledger_skips_processed_items_for_same_version(session_factory):
 
 
 @pytest.mark.asyncio
-async def test_new_version_reprocesses(session_factory):
+async def test_new_version_reprocesses_only_when_asked(session_factory):
     await _config(session_factory)
     async with session_factory() as db:
         for vid in ("AAA", "BBB"):
             db.add(TrackRecordProcessed(source_type="youtube", item_id=vid, extraction_version="tr-0"))
         await db.commit()
     svc, _, ext, _ = _svc(session_factory)
-    report = await _run(svc)
+    report = await _run(svc, reread_older=True)
     assert report.items_new == 2 and len(ext.received) == 2
 
 
@@ -299,7 +300,7 @@ async def test_backfill_over_feeder_seen_items_attaches_and_pushes_calls(session
         await db.commit()
 
     svc, _, _, trender = _svc(session_factory)
-    report = await _run(svc)
+    report = await _run(svc, reread_older=True)
     assert report.calls_pushed == 2
     assert {c["source_item_id"] for b in trender.pushed_calls for c in b} == {"AAA", "BBB"}
     assert trender.pushed_mentions == []  # discovery mentions were already pushed
@@ -583,3 +584,41 @@ async def test_from_collected_still_works_with_incremental_rows(session_factory)
     report = await svc3.run("Fin YT", date.today() - timedelta(days=100), 50, False,
                             lambda m: True, reuse_collected=True)
     assert orch3.specs == [] and report.items_found == 2
+
+
+@pytest.mark.asyncio
+async def test_new_version_alone_rereads_and_resends_nothing(session_factory):
+    """Raising EXTRACTION_VERSION must not re-read the back catalog on the next backfill."""
+    await _config(session_factory)
+    async with session_factory() as db:
+        db.add(TrackRecordProcessed(source_type="youtube", item_id="AAA", extraction_version="tr-0"))
+        await db.commit()
+    svc, _, ext, _ = _svc(session_factory)
+    asked = []
+    report = await _run(svc, confirm=lambda m: asked.append(m) or True)
+    assert [e["video_id"] for e in ext.received] == ["BBB"]
+    assert report.items_new == 1 and report.items_read_before == 1
+    assert "1 already read (by the feeder or an older version)" in asked[0]
+
+
+@pytest.mark.asyncio
+async def test_items_the_feeder_read_are_not_read_again_unless_asked(session_factory):
+    """The daily runner leaves only a ledger row without transcripts, no processed row."""
+    await _config(session_factory)
+    async with session_factory() as db:
+        cycle = Cycle(name="collector-mac:Fin YT", status=CycleStatus.COMPLETED, config_snapshot={})
+        db.add(cycle)
+        await db.flush()
+        db.add(CollectedData(cycle_id=cycle.id, source_type="youtube", item_count=1,
+                             data=[{"video_id": "AAA", "channel": "@fin"}]))
+        await db.commit()
+    svc, _, ext, _ = _svc(session_factory)
+    report = await _run(svc)
+    assert [e["video_id"] for e in ext.received] == ["BBB"]
+    assert report.items_new == 1 and report.items_read_before == 1
+
+    ext.received.clear()
+    report = await _run(svc, reread_older=True)
+    assert [e["video_id"] for e in ext.received] == ["AAA"]  # BBB: current version, done
+    ext.received.clear()
+    assert (await _run(svc, reread_older=True)).items_new == 0 and ext.received == []

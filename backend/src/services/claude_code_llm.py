@@ -47,6 +47,8 @@ class ClaudeCodeStructured:
         self.model = model or os.getenv("CLAUDE_CODE_MODEL", DEFAULT_MODEL)
         self.cli = cli
         self.timeout = timeout
+        # Set by every successful parse: the model id the CLI reports, else "alias:<asked for>".
+        self.answered_by: Optional[str] = None
         # Empty working dir: no project CLAUDE.md or local settings get picked up.
         self._cwd = tempfile.mkdtemp(prefix="claude-code-extract-")
 
@@ -89,4 +91,19 @@ class ClaudeCodeStructured:
         structured = payload.get("structured_output")
         if structured is None:
             raise ClaudeCodeError("claude -p returned no structured_output")
-        return self.schema.model_validate(structured)
+        answer = self.schema.model_validate(structured)
+        self.answered_by = _reported_model(payload) or f"alias:{self.model}"
+        return answer
+
+
+def _reported_model(payload: dict) -> Optional[str]:
+    """The model that wrote the answer, from the CLI's ``modelUsage`` (most output tokens)."""
+    usage = payload.get("modelUsage")
+    if not isinstance(usage, dict) or not usage:
+        return None
+
+    def output_tokens(name: str) -> int:
+        entry = usage[name]
+        return int((entry.get("outputTokens") if isinstance(entry, dict) else 0) or 0)
+
+    return max(usage, key=output_tokens)

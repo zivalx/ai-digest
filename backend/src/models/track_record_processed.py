@@ -2,8 +2,8 @@
 TrackRecordProcessed model - ledger for the track-record backfill.
 
 One row per (source_type, item_id, extraction_version) that the backfill has
-actually extracted, so re-runs skip finished items but a bumped
-``EXTRACTION_VERSION`` (new prompt) reprocesses them.
+actually extracted. Backfills and the feeder skip these items; items read with an
+older ``EXTRACTION_VERSION`` are read again only when a backfill is asked to.
 """
 from sqlalchemy import Column, String, DateTime, UniqueConstraint
 from sqlalchemy.sql import func

@@ -74,3 +74,46 @@ def test_chain_uses_claude_code_without_api_keys(monkeypatch):
     chain = ExtractionService(llm_providers="claude_code,anthropic").structured_llm
     assert chain.runnable.name == "extraction_provider_claude_code"
     assert list(chain.fallbacks) == []
+
+
+def _answer(model_usage):
+    body = {"type": "result", "subtype": "success", "is_error": False, "result": "",
+            "structured_output": {"picks": [{
+                "symbol": "ABC", "thesis": "t", "stance": "bullish", "sentiment_score": 0.5,
+                "confidence": 0.9, "quote": "q", "action": "buy"}]}}
+    if model_usage is not None:
+        body["modelUsage"] = model_usage
+    return json.dumps(body).encode()
+
+
+def test_parse_records_the_model_that_answered():
+    llm = ccl.ClaudeCodeStructured(PickList, model="sonnet")
+    llm.parse(_answer({"claude-small-1": {"outputTokens": 5},
+                       "claude-big-9": {"outputTokens": 400}}), b"", 0)
+    assert llm.answered_by == "claude-big-9"  # the one that wrote the answer, not a helper
+    for usage in (None, {}, "junk"):
+        llm.parse(_answer(usage), b"", 0)
+        assert llm.answered_by == "alias:sonnet"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("usage,label", [({"claude-big-9": {"outputTokens": 1}}, "claude-big-9"),
+                                         (None, "alias:sonnet")])
+async def test_call_payload_carries_the_model_that_answered(monkeypatch, usage, label):
+    class FakeProc:
+        returncode = 0
+
+        async def communicate(self, data):
+            return _answer(usage), b""
+
+    async def fake_exec(*cmd, **kw):
+        return FakeProc()
+
+    monkeypatch.delenv("CLAUDE_CODE_MODEL", raising=False)
+    monkeypatch.setattr(ccl.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(ccl, "claude_code_available", lambda cli="claude": True)
+    svc = ExtractionService(model="configured-model", llm_providers="claude_code")
+    (m,) = await svc.extract([{"source": "youtube", "video_id": "V", "channel": "c",
+                               "transcript": "x", "ts": "2026-01-01T00:00:00Z"}])
+    call = ExtractionService.to_call_payload(m, "feeder", svc.model)
+    assert call["extractor_model"] == label
